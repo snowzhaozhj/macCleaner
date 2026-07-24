@@ -329,7 +329,10 @@ fn best_matching_rule<'a>(path: &std::path::Path, rules: &'a [CleanRule]) -> Opt
 /// 路径的清理归属（只读认知辅助）：命中某条内置规则时返回其分类与安全等级。与删除证据
 /// 语义正交——归因回答「这属于哪一类清理」，删除证据回答「删了有什么后果」。**不参与**
 /// 预选、勾选或删除授权（删除仍走 [`deletion_evidence_for_path`] 的 fail-closed 重分类）。
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+///
+/// 不 derive serde：GUI 在 IPC 边界前把它映射成 `NodeAttribution`（KTD3，未命中投影为
+/// `None`），故 `Attribution` 从不上线，不是传输类型。`PartialEq` 供核心测试断言。
+#[derive(Debug, Clone, PartialEq)]
 pub struct Attribution {
     pub category: String,
     pub safety: SafetyLevel,
@@ -1146,7 +1149,17 @@ patterns = [{ exact = "Documents" }]
         let user = user_rules_from_str(toml, "测试");
         assert_eq!(user.len(), 1, "用户规则应通过门禁加载（用于扩展扫描范围）");
         let target = home().join("Documents/secret.txt");
-        // 归因传入 builtin_rules，绝不含用户规则——即便用户规则命中，归因仍应为 None。
+
+        // 先证明这条用户规则**确实会命中** target——否则本测试退化为"Documents 不在 builtin"
+        // 的重复断言，即使归因误接 all_rules() 也照样通过（评审 #1）。用 `_in_rules` 变体把
+        // 用户规则直接喂进匹配内核，命中即说明：若归因信任面含用户规则，target 会被归类。
+        assert!(
+            attribution_for_path_in_rules(&target, &user).is_some(),
+            "前提校验：用户规则应命中 target，否则本测试无法证明信任边界"
+        );
+
+        // 归因公开入口只信 builtin_rules——即便上面证明了用户规则会命中，归因仍应为 None。
+        // 若实现误从 all_rules() 取规则，此断言会失败。
         assert!(
             attribution_for_path(&target).is_none(),
             "归因绝不能被用户叠加规则污染为可清理归类（信任边界）"
