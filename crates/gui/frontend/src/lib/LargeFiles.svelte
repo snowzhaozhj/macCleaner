@@ -43,9 +43,16 @@
       const result = await largeFiles(REQUEST_LIMIT);
       report = result;
       // 清单 ≤200 条，一次批量查归因即可（复用既有命令，不新增归因路径）。
+      // 归因失败**单独降级**：它只是认知辅助，失败时全部显示「未识别」即可，绝不能让
+      // 已经拿到的清单被错误横幅顶掉（与 Analyze.svelte 的归因 catch 同一 fail-soft 模式）。
       if (result.files.length > 0) {
-        const attributions = await attributeNodes(result.files.map((f) => f.path));
-        attributionByPath = new Map(attributions.map((a) => [a.path, a]));
+        const paths = result.files.map((f) => f.path);
+        try {
+          const attributions = await attributeNodes(paths);
+          attributionByPath = new Map(attributions.map((a) => [a.path, a]));
+        } catch {
+          attributionByPath = new Map();
+        }
       }
     } catch (e) {
       error = String(e);

@@ -7,14 +7,38 @@
 
 use crate::app::{App, FlatRow};
 use crate::theme;
-use crate::ui::chrome;
+use crate::ui::{chrome, text};
 use humansize::{format_size, DECIMAL};
 use mc_core::models::{ScanResult, SafetyLevel};
+use mc_core::rules::Attribution;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem};
 use ratatui::Frame;
+
+/// 只读归因列宽（安全字形 + 空格 + 分类名裁剪宽度）。
+///
+/// Analyze 节点行与大文件面板共用**同一个**数字：两处若各写一遍，调宽一处就会让另一处的
+/// 列预算错位（analyzer 的 `bar_width` 正是减去这个宽度算出来的）。
+pub const ATTRIBUTION_COL_WIDTH: usize = 12;
+
+/// 只读归因单元格：命中内置规则显示「安全字形 + 分类名」（安全色），未命中留固定宽空白。
+///
+/// Analyze 节点行与大文件面板共用。留空而非写「未识别」是刻意的——空白不暗示任何结论，
+/// 而这一列只做认知辅助，绝不能被读成「可安全删除」。
+pub fn attribution_span(attribution: Option<&Attribution>) -> Span<'static> {
+    match attribution {
+        Some(attr) => Span::styled(
+            text::fit_width(
+                &format!("{} {}", theme::safety_symbol(attr.safety), attr.category),
+                ATTRIBUTION_COL_WIDTH,
+            ),
+            Style::default().fg(theme::safety_color(attr.safety)),
+        ),
+        None => Span::raw(" ".repeat(ATTRIBUTION_COL_WIDTH)),
+    }
+}
 
 /// 渲染扁平分类/文件列表到指定区域（扫描页与结果页共用，确保切换无差异）。
 /// 仅 `title`（边框标题）由调用方区分。

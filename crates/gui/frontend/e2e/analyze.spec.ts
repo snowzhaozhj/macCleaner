@@ -168,6 +168,43 @@ test("大文件清单：截断时披露真实总数，未截断时不显示", as
   ).toBeVisible();
 });
 
+test("大文件清单：归因查询失败只降级为「未识别」，不隐藏清单", async ({ page }) => {
+  // 归因是只读认知辅助，失败不该把已经拿到的清单顶掉（评审 P2）。
+  await gotoAnalyzeReady(page, {
+    ...defaultHandlers(),
+    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    large_files: { result: largeFileReport(LARGE_FILES) },
+    attribute_nodes: { error: "归因后端挂了" },
+  });
+
+  await page.getByRole("button", { name: /大文件/ }).click();
+  await expect(page.getByTitle(LARGE_FILES[0].path)).toBeVisible();
+  await expect(page.getByText("未识别").first()).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("大文件清单：重新分析后区块重置，不残留上次分析的清单", async ({ page }) => {
+  await gotoAnalyzeReady(page, {
+    ...defaultHandlers(),
+    analyze: {
+      sequence: [
+        { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+        { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+      ],
+    },
+    large_files: { result: largeFileReport(LARGE_FILES) },
+  });
+
+  await page.getByRole("button", { name: /大文件/ }).click();
+  await expect(page.getByTitle(LARGE_FILES[0].path)).toBeVisible();
+
+  await page.getByRole("button", { name: "重新分析" }).click();
+  await expect(page.getByRole("checkbox", { name: "/Users/tester/Movies" })).toBeVisible();
+  // 区块回到折叠态：上次的清单不得残留（依赖组件在扫描相位卸载）。
+  await expect(page.getByTitle(LARGE_FILES[0].path)).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /大文件.*展开/ })).toBeVisible();
+});
+
 test("大文件清单：空清单显示中性空态而非错误", async ({ page }) => {
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),

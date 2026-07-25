@@ -8,6 +8,7 @@
 
 use crate::app::{App, LargeFilePanel};
 use crate::theme;
+use crate::ui::rows::{self, ATTRIBUTION_COL_WIDTH};
 use crate::ui::{chrome, text};
 use humansize::{format_size, DECIMAL};
 use mc_core::rules::attributions_for_paths;
@@ -18,8 +19,6 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragra
 use ratatui::Frame;
 use std::path::PathBuf;
 
-/// 归因列宽（字形 + 空格 + 分类名裁剪宽度），与 analyzer 行的归因列同宽。
-const ATTRIBUTION_COL_WIDTH: usize = 12;
 /// 大小列宽：humansize DECIMAL 最长 9 字符（如 `406.73 MB`）。
 const SIZE_COL_WIDTH: usize = 9;
 
@@ -53,9 +52,14 @@ pub fn draw(f: &mut Frame, app: &App) {
     };
 
     let screen = f.area();
+    // 极窄/极矮终端下直接不画：覆盖层至少要容下上下边框 + 一行内容，否则宁可让下层界面
+    // 保持完整，也不要画一个溢出屏幕的框（`.max(3)` 那种下限会算出比屏幕还高的 area）。
+    if screen.height < 3 || screen.width < 4 {
+        return;
+    }
     let width = (screen.width * 9 / 10).max(20).min(screen.width);
     let rows = u16::try_from(panel.report.files.len().max(1)).unwrap_or(u16::MAX);
-    let height = rows.saturating_add(2).min(screen.height).max(3);
+    let height = rows.saturating_add(2).min(screen.height);
     let area = Rect {
         x: screen.x + (screen.width.saturating_sub(width)) / 2,
         y: screen.y + (screen.height.saturating_sub(height)) / 2,
@@ -112,25 +116,13 @@ pub fn draw(f: &mut Frame, app: &App) {
                 path_style = theme::cursor_highlight(path_style.add_modifier(Modifier::BOLD));
             }
 
-            // 归因列：命中显示 `● 分类名`（安全色），未命中留空——不能用留白暗示「安全可删」，
-            // 也不能渲染成负面提示；标题里的「未识别」语义由留空 + 无字形共同表达。
-            let attribution_span = match attribution {
-                Some(attr) => Span::styled(
-                    text::fit_width(
-                        &format!("{} {}", theme::safety_symbol(attr.safety), attr.category),
-                        ATTRIBUTION_COL_WIDTH,
-                    ),
-                    Style::default().fg(theme::safety_color(attr.safety)),
-                ),
-                None => Span::raw(" ".repeat(ATTRIBUTION_COL_WIDTH)),
-            };
-
             ListItem::new(Line::from(vec![
                 Span::styled(
                     format!(" {:>SIZE_COL_WIDTH$} ", format_size(file.size, DECIMAL)),
                     Style::default().fg(theme::ink_muted()),
                 ),
-                attribution_span,
+                // 归因单元格与 analyzer 节点行共用同一构造（命中 = 字形 + 分类名，未命中留空）。
+                rows::attribution_span(attribution),
                 // 完整路径（home 缩写为 ~、过长中段省略）：只读面板不提供跳转，路径是用户
                 // 手动导航过去的唯一线索，故给完整路径而非仅文件名。
                 Span::styled(text::ellipsize_path(&file.path, path_width), path_style),
@@ -186,6 +178,60 @@ mod tests {
             title(&panel).contains("快照于 123456 个文件"),
             "扫描期必须标注快照时点，避免被误认为实时"
         );
+    }
+
+    /// 在给定尺寸的终端里真渲染一次面板，返回屏幕文本（尺寸过小的情况只验不 panic）。
+    fn render_at(width: u16, height: u16, panel: LargeFilePanel) -> String {
+        use crate::app::App;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = App::new();
+        app.large_files = Some(panel);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| draw(f, &app)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect::<String>()
+    }
+
+    #[test]
+    fn renders_rows_with_size_and_path() {
+        // 注：TestBackend 缓冲里宽字符后会补一个空格单元（"大 文 件"），故与既有 analyzer
+        // 渲染测试一致——只对 ASCII 与字形断言，中文文案由 `title()` 的三条单测覆盖。
+        let screen = render_at(100, 20, LargeFilePanel::new(report(2, 2), None));
+        assert!(screen.contains("f0.bin"), "应渲染出清单里的文件名");
+        assert!(screen.contains("104.86 MB"), "应渲染出人类可读的大小列");
+    }
+
+    #[test]
+    fn renders_shared_attribution_cell_for_rule_hit() {
+        // 命中内置规则的路径应出现安全字形——证明面板确实接上了与 analyzer 行共用的
+        // `rows::attribution_span`，而不是把归因列漏掉或另写一份。
+        let hit = mc_core::platform::get_home_dir().join("Library/Caches/big.bin");
+        let panel = LargeFilePanel::new(
+            LargeFileReport {
+                files: vec![LargeFile { path: hit, size: DEFAULT_LARGE_FILE_THRESHOLD }],
+                total_matched: 1,
+                threshold: DEFAULT_LARGE_FILE_THRESHOLD,
+            },
+            None,
+        );
+        let screen = render_at(100, 20, panel);
+        assert!(screen.contains('●'), "命中 Safe 规则的大文件应显示安全字形 ●");
+    }
+
+    #[test]
+    fn tiny_terminal_does_not_overflow_or_panic() {
+        // 覆盖层至少要容下上下边框 + 一行内容；比这更矮的终端直接不画，
+        // 而不是算出一个比屏幕还高的 area（会溢出/panic）。
+        for (w, h) in [(80_u16, 2_u16), (80, 1), (3, 10), (1, 1)] {
+            let _ = render_at(w, h, LargeFilePanel::new(report(5, 5), None));
+        }
     }
 
     #[test]
