@@ -295,6 +295,35 @@ mod tests {
     }
 
     #[test]
+    fn serialized_field_names_are_the_ipc_contract() {
+        // GUI 前端的 `LargeFileReport` / `LargeFile` 类型与 e2e 的 mock 都是**手写**的：
+        // 若这里的字段名漂移，前端 mock 仍会全绿而真机拿到的键名对不上（静默失效）。
+        // 故把序列化后的键集合钉死——改名必须同时改 src/lib/ipc.ts 与 e2e fixtures。
+        // 已反向验证：给 total_matched 加 serde rename 后本断言确实变红。
+        let report = collect(&[("/f", T, true)], T, MAX_LARGE_FILES);
+        let value: serde_json::Value = serde_json::to_value(&report).expect("序列化报告");
+        let keys: std::collections::BTreeSet<&str> =
+            value.as_object().expect("报告是对象").keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            ["files", "threshold", "total_matched"].into_iter().collect(),
+            "报告字段名是 IPC 契约（前端 LargeFileReport 依赖）"
+        );
+
+        let file_keys: std::collections::BTreeSet<&str> = value["files"][0]
+            .as_object()
+            .expect("清单项是对象")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            file_keys,
+            ["path", "size"].into_iter().collect(),
+            "清单项字段名是 IPC 契约（前端 LargeFile 依赖）"
+        );
+    }
+
+    #[test]
     fn report_carries_threshold_for_ui_copy() {
         let report = collect(&[], DEFAULT_LARGE_FILE_THRESHOLD, MAX_LARGE_FILES);
         assert_eq!(report.threshold, DEFAULT_LARGE_FILE_THRESHOLD);
