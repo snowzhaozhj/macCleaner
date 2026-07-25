@@ -387,6 +387,13 @@ fn handle_key(
         app.show_help = false;
         return;
     }
+    // 大文件清单面板：模态且**只读**。打开时只响应滚动/关闭键，其余键（尤其 x 删除、
+    // Space/d 标记）一律吞掉不透传——这是 R6 只读边界的按键层守卫。鼠标侧的同一守卫在
+    // mouse.rs（覆盖层白名单），两侧缺一不可。
+    if app.large_files.is_some() {
+        handle_large_files_key(app, key, modifiers);
+        return;
+    }
     // ? 打开帮助覆盖层
     if key == KeyCode::Char('?') {
         app.show_help = true;
@@ -491,6 +498,32 @@ pub(crate) fn toggle_marked(marked: &mut HashSet<PathBuf>, path: PathBuf) {
 }
 
 // ===== 各状态键盘处理 =====
+
+/// 大文件清单面板键盘处理：只滚动与关闭，**没有任何写操作**。
+///
+/// 面板是只读认知层，故这里刻意不提供标记/删除/全选任何入口；未列出的键被上游吞掉，
+/// 不会透传到下层 analyzer（否则 `x` 会在面板之上弹出删除确认，把只读面板变成删除入口）。
+fn handle_large_files_key(app: &mut App, key: KeyCode, modifiers: KeyModifiers) {
+    let Some(panel) = &mut app.large_files else {
+        return;
+    };
+    match key {
+        KeyCode::Esc | KeyCode::Char('F' | 'q') => app.large_files = None,
+        KeyCode::Up | KeyCode::Char('k') => panel.cursor_up(1),
+        KeyCode::Down | KeyCode::Char('j') => panel.cursor_down(1),
+        KeyCode::PageUp => panel.cursor_up(PAGE_STEP),
+        KeyCode::PageDown => panel.cursor_down(PAGE_STEP),
+        KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => {
+            panel.cursor_up(PAGE_STEP);
+        }
+        KeyCode::Char('d') if modifiers.contains(KeyModifiers::CONTROL) => {
+            panel.cursor_down(PAGE_STEP);
+        }
+        KeyCode::Home | KeyCode::Char('g') => panel.cursor_top(),
+        KeyCode::End | KeyCode::Char('G') => panel.cursor_bottom(),
+        _ => {}
+    }
+}
 
 /// 结果页键盘处理
 fn handle_results_key(app: &mut App, key: KeyCode, modifiers: KeyModifiers, _events: &EventHandler) {
@@ -1247,6 +1280,155 @@ mod tests {
         request_leave_to_menu(&mut app, &mut None, &mut None, &mut None);
         assert!(matches!(app.state, AppState::Menu));
         assert!(!app.pending_leave);
+    }
+
+    // ===== 大文件清单面板（只读边界 + 快照语义）=====
+
+    /// 建一棵含超阈值大文件的 live 树（`file_count` 可控，用于快照时点断言）。
+    fn live_app_with_big_file() -> App {
+        use mc_core::large_files::DEFAULT_LARGE_FILE_THRESHOLD as T;
+        let mut app = live_app(vec![
+            DirNode::new_file(PathBuf::from("/r/big.bin"), "big.bin".into(), T + 1),
+            DirNode::new_file(PathBuf::from("/r/small.bin"), "small.bin".into(), 10),
+        ]);
+        if let crate::app::AppState::AnalyzingLive { file_count, .. } = &mut app.state {
+            *file_count = 42;
+        }
+        app
+    }
+
+    #[test]
+    fn f_opens_read_only_large_file_panel() {
+        let mut app = live_app_with_big_file();
+        press(&mut app, KeyCode::Char('F'));
+        let panel = app.large_files.as_ref().expect("F 应打开大文件面板");
+        assert_eq!(panel.report.files.len(), 1, "只有超阈值的 big.bin 入清单");
+        assert_eq!(panel.report.files[0].path, PathBuf::from("/r/big.bin"));
+        assert_eq!(panel.at_file_count, Some(42), "扫描期应记录快照时点");
+        assert!(app.marked.is_empty(), "打开面板不得产生任何标记");
+    }
+
+    #[test]
+    fn panel_swallows_delete_and_mark_keys() {
+        // R6 按键入口：面板是只读的，x 不得弹删除确认、Space/d 不得改 marked，
+        // 且这些键不能透传到下层 analyzer。
+        let mut app = live_app_with_big_file();
+        press(&mut app, KeyCode::Char('F'));
+        press(&mut app, KeyCode::Char('x'));
+        assert!(app.confirm_delete.is_none(), "面板打开时 x 不得弹出删除确认");
+        press(&mut app, KeyCode::Char(' '));
+        press(&mut app, KeyCode::Char('d'));
+        assert!(app.marked.is_empty(), "面板打开时标记键不得写 marked");
+        assert!(app.large_files.is_some(), "这些键应被吞掉，不该顺带关闭面板");
+    }
+
+    #[test]
+    fn panel_swallows_mouse_clicks_on_list_below() {
+        // R6 鼠标入口：mouse.rs 的覆盖层守卫是显式标志白名单，若漏加本面板，左键点击会穿透
+        // 覆盖层去 toggle 下层 analyzer 行的标记——只读边界从鼠标侧漏空。这条是那个洞的回归锚。
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::layout::Rect;
+
+        let mut app = live_app_with_big_file();
+        let term = Rect::new(0, 0, 80, 24);
+        // three_row_layout: header 占 y=0..2，body 从 y=3 起，其上边框 1 行 → 首个内容行是 y=4。
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 5,
+            row: 4,
+            modifiers: KeyModifiers::empty(),
+        };
+
+        // 先证明这个坐标在没有面板时确实会标记（否则测试可能因坐标打空而假绿）。
+        crate::mouse::handle_mouse(&mut app, click, term);
+        assert!(!app.marked.is_empty(), "基线：无面板时该坐标应能标记，否则本测试无意义");
+
+        app.marked.clear();
+        press(&mut app, KeyCode::Char('F'));
+        crate::mouse::handle_mouse(&mut app, click, term);
+        assert!(app.marked.is_empty(), "面板打开时鼠标点击不得产生标记");
+    }
+
+    #[test]
+    fn panel_snapshot_does_not_follow_incremental_stream() {
+        // KTD5：面板持有值快照，打开后新到达的大文件不进入面板；关闭再打开才刷新。
+        use crate::progress::handle_analyze_entry;
+        use mc_core::large_files::DEFAULT_LARGE_FILE_THRESHOLD as T;
+        use mc_core::progress::AnalyzeEvent;
+        use mc_core::IncrementalTreeBuilder;
+
+        let mut app = live_app_with_big_file();
+        press(&mut app, KeyCode::Char('F'));
+        assert_eq!(app.large_files.as_ref().unwrap().report.files.len(), 1);
+
+        let mut builder = IncrementalTreeBuilder::new();
+        handle_analyze_entry(
+            &mut app,
+            AnalyzeEvent::Entry {
+                name: "newer.bin".into(),
+                path: PathBuf::from("/r/newer.bin"),
+                size: T * 9,
+                is_file: true,
+            },
+            &mut builder,
+        );
+        assert_eq!(
+            app.large_files.as_ref().unwrap().report.files.len(),
+            1,
+            "面板内容是快照，不随增量流变化"
+        );
+
+        press(&mut app, KeyCode::Char('F')); // 关闭
+        assert!(app.large_files.is_none());
+        press(&mut app, KeyCode::Char('F')); // 重开 → 刷新
+        assert_eq!(
+            app.large_files.as_ref().unwrap().report.files.len(),
+            2,
+            "重开应看到新到达的大文件"
+        );
+    }
+
+    #[test]
+    fn panel_closes_on_transition_to_sorting() {
+        // 面板若跨过 finalize 存活：① 快照来自旧树语义过期；② 它会吞掉 Sorting 屏的 Esc
+        // 取消键，用户会以为卡死。故转移时必须关闭。
+        use crate::progress::transition_to_sorting;
+        use crate::AppState;
+
+        let mut app = live_app_with_big_file();
+        press(&mut app, KeyCode::Char('F'));
+        assert!(app.large_files.is_some());
+        transition_to_sorting(&mut app, &mut None, &mut None, &mut None);
+        assert!(matches!(app.state, AppState::Sorting));
+        assert!(app.large_files.is_none(), "进入 Sorting 必须关闭大文件面板");
+    }
+
+    #[test]
+    fn analyze_states_advertise_the_panel_key() {
+        use crate::keymap::hints_for;
+        use crate::AppState;
+        use std::sync::Arc;
+
+        let live = live_app_with_big_file();
+        assert!(
+            hints_for(&live.state).iter().any(|h| h.keys == "F"),
+            "AnalyzingLive 的键位表应包含 F"
+        );
+
+        let mut settled = App::new();
+        settled.state = AppState::Analyzing {
+            tree_root: Arc::new(DirNode::new_dir(PathBuf::from("/r"), "r".into())),
+            nav_path: Vec::new(),
+            cursor: 0,
+            cursor_stack: Vec::new(),
+        };
+        assert!(
+            hints_for(&settled.state).iter().any(|h| h.keys == "F"),
+            "Analyzing 的键位表应包含 F"
+        );
+        // 稳定态打开面板不标注快照时点（树已 finalize，内容就是全部）。
+        press(&mut settled, KeyCode::Char('F'));
+        assert_eq!(settled.large_files.as_ref().unwrap().at_file_count, None);
     }
 
     // ===== 鼠标：命中测试 / 滚动 / 视口起始行 =====

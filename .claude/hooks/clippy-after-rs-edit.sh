@@ -28,8 +28,19 @@ if [[ -z "$crate" ]]; then
   exit 0
 fi
 
+# 包名从该 crate 自己的 Cargo.toml 读，不由目录名推导——`crates/cli` 的包名是 `mc`
+# 而非 `mc-cli`，旧的 `mc-$crate` 拼接会让编辑 CLI 源文件永久失败（`-p mc-cli` 无此包）。
+manifest="$project_dir/crates/$crate/Cargo.toml"
+if [[ ! -r "$manifest" ]]; then
+  exit 0
+fi
+package=$(sed -nE 's/^name[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' "$manifest" | head -1)
+if [[ -z "$package" ]]; then
+  exit 0
+fi
+
 cd "$project_dir"
-if ! output=$(cargo clippy -p "mc-$crate" --all-targets -- -D warnings 2>&1); then
+if ! output=$(cargo clippy -p "$package" --all-targets -- -D warnings 2>&1); then
   {
     echo "clippy failed for crate '$crate' after editing $rel:"
     echo "$output" | tail -40

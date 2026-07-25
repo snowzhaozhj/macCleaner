@@ -18,6 +18,7 @@ import type {
   SafetyLevel,
   PathSafety,
   NodeAttribution,
+  LargeFileReport,
   AppInfo,
 } from "../../src/lib/ipc";
 import type { Handlers, HandlerSpec } from "./tauri-mock";
@@ -236,6 +237,22 @@ const FAKE_HOME = "/Users/tester";
  * Analyze 只读归因夹具（U2）。默认所有路径「未识别」（category/safety 皆 null）；
  * 命中项经 `hits` 覆盖为 { category, safety }。顺序与输入路径一致（后端契约）。
  */
+/**
+ * 大文件清单报告。`totalMatched` 省略时等于 files 长度（未截断）；显式传更大的值即模拟截断，
+ * 用于断言 UI 是否诚实披露「共 M 项」。
+ */
+export function largeFileReport(
+  files: { path: string; size: number }[],
+  totalMatched?: number,
+  threshold = 100 * 1024 * 1024,
+): LargeFileReport {
+  return {
+    files,
+    total_matched: totalMatched ?? files.length,
+    threshold,
+  };
+}
+
 export function nodeAttributions(
   paths: string[],
   hits: Record<string, { category: string; safety: SafetyLevel }> = {},
@@ -274,6 +291,8 @@ export function defaultHandlers(): Handlers {
     classify_marked: { result: [] as PathSafety[] },
     // 归因默认空（全部「未识别」）：只读认知辅助，进入 ready 层即触发，不影响任何删除断言。
     attribute_nodes: { result: [] as NodeAttribution[] },
+    // 大文件清单默认空：区块惰性加载（展开才调），默认值只为避免未注册 reject。
+    large_files: { result: largeFileReport([]) },
     delete_marked: { events: [], result: cleanReport([], 0) },
     cancel_scan: { result: null },
     open_trash: { result: null },

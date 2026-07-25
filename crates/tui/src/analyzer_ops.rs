@@ -11,10 +11,13 @@ use std::sync::Arc;
 use crossbeam_channel::Receiver;
 use crossterm::event::{KeyCode, KeyModifiers};
 use humansize::{format_size, DECIMAL};
+use mc_core::large_files::{
+    large_files_from_tree, DEFAULT_LARGE_FILE_THRESHOLD, MAX_LARGE_FILES,
+};
 use mc_core::models::DirNode;
 use mc_core::progress::AnalyzeEvent;
 
-use crate::app::{self, App, AppState};
+use crate::app::{self, App, AppState, LargeFilePanel};
 use crate::delete::analyzer_confirm_items;
 use mc_core::IncrementalTreeBuilder;
 use crate::progress::cancel_analyze_to_menu;
@@ -148,8 +151,35 @@ pub(crate) fn clamp_nav_after_prune(
     *cursor = if len == 0 { 0 } else { (*cursor).min(len - 1) };
 }
 
+/// 打开大文件清单面板：对当前树**收集一次快照**存入 `App.large_files`。
+///
+/// 快照而非每帧重算：整树递归是 O(n)，而列表渲染专门做过 O(visible) 优化，逐帧 O(n) 会掉帧。
+/// 按值快照也让面板与增量流的实时重排彻底解耦（不持树引用、不依赖 children 索引）。
+/// `at_file_count` 仅在 `AnalyzingLive`（树仍在生长）时给出，用于在标题标注快照时点。
+pub(crate) fn open_large_files_panel(app: &mut App) {
+    let snapshot = match &app.state {
+        AppState::Analyzing { tree_root, .. } => Some((
+            large_files_from_tree(tree_root, DEFAULT_LARGE_FILE_THRESHOLD, MAX_LARGE_FILES),
+            None,
+        )),
+        AppState::AnalyzingLive { tree_root, file_count, .. } => Some((
+            large_files_from_tree(tree_root, DEFAULT_LARGE_FILE_THRESHOLD, MAX_LARGE_FILES),
+            Some(*file_count),
+        )),
+        _ => None,
+    };
+    if let Some((report, at_file_count)) = snapshot {
+        app.large_files = Some(LargeFilePanel::new(report, at_file_count));
+    }
+}
+
 /// 磁盘分析器键盘处理（Analyzing 状态，完成后的纯内存导航）
 pub(crate) fn handle_analyzer_key(app: &mut App, key: KeyCode, modifiers: KeyModifiers) {
+    // 大文件清单（F）：只读面板，先于状态借用处理——它要整树快照，不能借在某一层节点上。
+    if key == KeyCode::Char('F') {
+        open_large_files_panel(app);
+        return;
+    }
     if let AppState::Analyzing {
         tree_root,
         nav_path,
@@ -248,6 +278,11 @@ pub(crate) fn handle_analyzer_live_key(
     // 完全独立；按路径经 size_desc_order 置换翻译 + .get() 兜底，把实时重排的 TOCTOU
     // 降为安全 no-op（曾因"按位置标记误标最大项"而被 75eaa4f 一刀切封锁，此处按路径根治）。
     // 删除（x）见 confirm_accept：提交时先 finalize 部分树再删（KTD1）。
+    // 大文件清单（F）：只读快照面板，扫描期同样可看（不标记故无实时重排风险）。
+    if key == KeyCode::Char('F') {
+        open_large_files_panel(app);
+        return;
+    }
     // 先提取需要的字段进行操作
     if let AppState::AnalyzingLive {
         tree_root,

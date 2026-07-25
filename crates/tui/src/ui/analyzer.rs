@@ -1,5 +1,6 @@
 use crate::app::{App, AppState};
 use crate::theme;
+use crate::ui::rows::{self, ATTRIBUTION_COL_WIDTH};
 use crate::ui::{chrome, text};
 use humansize::{format_size, DECIMAL};
 use mc_core::models::DirNode;
@@ -11,9 +12,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
-const LARGE_FILE_THRESHOLD: u64 = 100 * 1024 * 1024;
-/// 归因列宽（字形 + 空格 + 分类名裁剪宽度）。命中显示 `● Node.js`，未命中留空。
-const ATTRIBUTION_COL_WIDTH: usize = 12;
+/// 行内大文件高亮阈值——引用 core 单一真源，与大文件清单面板同口径（改一处三面一致）。
+const LARGE_FILE_THRESHOLD: u64 = mc_core::large_files::DEFAULT_LARGE_FILE_THRESHOLD;
 
 /// 按 size 降序返回 children 的**显示顺序索引排列**（稳定排序，等大小保持插入序）。
 ///
@@ -181,17 +181,8 @@ fn render_children_list(
 
             // 归因列（只读）：命中显示 `● 分类名`（字形 + 分类名，安全色），未命中留空。
             // 光标行不覆盖归因色——归因是独立认知通道，光标高亮只作用于名称/条形。
-            let attribution_span = match attribution {
-                Some(attr) => {
-                    let symbol = theme::safety_symbol(attr.safety);
-                    let text = text::fit_width(
-                        &format!("{symbol} {}", attr.category),
-                        ATTRIBUTION_COL_WIDTH,
-                    );
-                    Span::styled(text, Style::default().fg(theme::safety_color(attr.safety)))
-                }
-                None => Span::raw(" ".repeat(ATTRIBUTION_COL_WIDTH)),
-            };
+            // 单元格构造与大文件面板共用 `rows::attribution_span`（两处曾各写一份相同代码）。
+            let attribution_span = rows::attribution_span(attribution);
 
             ListItem::new(Line::from(vec![
                 // 统一行左段：导航符 + 复选框（marked 时 name_style 已叠 danger + 删除线）。
@@ -483,6 +474,7 @@ mod tests {
     // --- U3 归因渲染（只读认知标注）---
 
     use super::{draw, ATTRIBUTION_COL_WIDTH};
+
     use crate::app::{App, AppState};
     use ratatui::backend::TestBackend;
     use ratatui::Terminal;

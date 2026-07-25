@@ -23,6 +23,7 @@
   import AnalyzeReviewRow from "../lib/AnalyzeReviewRow.svelte";
   import AttributionTag from "../lib/AttributionTag.svelte";
   import SkippedNoPermission from "../lib/SkippedNoPermission.svelte";
+  import LargeFiles from "../lib/LargeFiles.svelte";
   import type { ConfirmItem } from "../lib/ConfirmDelete.svelte";
   import type { Command } from "../lib/palette";
   import { registerRouteCommands } from "../lib/palette-registry.svelte";
@@ -354,7 +355,14 @@
       });
   });
 
-  const LARGE_FILE = 100 * 1024 * 1024; // 100 MiB
+  /**
+   * 行内大文件高亮阈值（100 MiB）。必须与 core 的 `DEFAULT_LARGE_FILE_THRESHOLD` 一致，
+   * 由 `large-file-threshold.test.ts` 静态解析 Rust 源文件断言——改一侧即红。
+   *
+   * 为什么不用后端回传的 `threshold`：`large_files` 命令只在用户展开大文件区块时才调用，
+   * 而行内高亮在**普通浏览时**就要着色，那时还没有任何阈值可用。
+   */
+  const LARGE_FILE = 100 * 1024 * 1024;
   const SKELETON_ROWS = 6;
 </script>
 
@@ -414,7 +422,7 @@
         <ul class="rows">
           {#each sortedChildren as node (`${currentNode?.path}\0${node.path}`)}
             {@const isMarked = marked.has(node.path)}
-            {@const isLarge = node.is_file && node.size > LARGE_FILE}
+            {@const isLarge = node.is_file && node.size >= LARGE_FILE}
             {@const canEnter = !node.is_file && node.children.length > 0}
             {@const isExpanded = expanded.has(node.path)}
             {@const panelId = reviewPanelId(node.path)}
@@ -470,6 +478,7 @@
             </li>
           {/each}
         </ul>
+        <LargeFiles />
         <SkippedNoPermission {skipped} />
       {/if}
     {/if}

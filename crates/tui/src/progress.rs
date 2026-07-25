@@ -277,6 +277,10 @@ pub(crate) fn transition_to_sorting(
     // 进入新 AppState 时主动清除瞬时提示：AnalyzingLive 的"扫描进行中不可标记/删除"toast
     // 不应残留到 Sorting/Analyzing（KTD7）。放在转换点而非按键处，故静态态提示仍走"下次按键清除"。
     app.status_message = None;
+    // 大文件面板同样不跨状态存活：① 它的快照来自即将被 finalize 的旧树，跨过 finalize 后语义
+    // 过期；② Sorting 屏的按键语义是 Esc/Backspace 取消并返回，面板若仍在拦截按键会把取消键
+    // 吞掉，用户会以为界面卡死。
+    app.large_files = None;
     if let AppState::AnalyzingLive { .. } = &app.state {
         let old = std::mem::replace(&mut app.state, AppState::Menu);
         if let AppState::AnalyzingLive { tree_root, .. } = old {

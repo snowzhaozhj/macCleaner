@@ -41,8 +41,12 @@ pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent, term_area: Rect) {
         }
         return;
     }
-    // 帮助/过滤覆盖层：忽略鼠标，保持键盘语义。
-    if app.show_help || app.filter_active {
+    // 帮助/过滤/大文件覆盖层：忽略鼠标，保持键盘语义。
+    //
+    // 大文件面板必须列在这里：它是**只读**面板，而下层 analyzer 列表的左键点击会 toggle 标记
+    // （`mouse_click` → `toggle_marked`，与键盘标记共用同一条路径）。只在按键分发处拦截等于
+    // 只锁住一半入口——鼠标点击会穿透覆盖层去标记它下面那一行，只读边界从鼠标侧漏空。
+    if app.show_help || app.filter_active || app.large_files.is_some() {
         return;
     }
 

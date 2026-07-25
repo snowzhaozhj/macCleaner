@@ -98,30 +98,36 @@ const rustArgs = parseRustCommandArgs(commandSrcs);
 const ipcCalls = parseIpcInvocations(ipcSrc);
 
 describe("IPC 契约守卫（R4）", () => {
-  it("Rust 注册表解析出 18 个命令", () => {
-    expect(registered.length).toBe(18);
-    expect(new Set(registered)).toEqual(
-      new Set([
-        "scan_clean",
-        "clean",
-        "cancel_scan",
-        "scan_purge",
-        "purge",
-        "scan_uninstall",
-        "resolve_leftovers",
-        "uninstall",
-        "analyze",
-        "classify_marked",
-        "delete_marked",
-        "scan_orphans",
-        "clean_orphans",
-        "check_fda",
-        "open_fda_settings",
-        "open_trash",
-        "undo",
-        "reveal_in_finder",
-      ]),
-    );
+  // 只维护**一份**命令清单：原先「硬编码条数 + 清单」两处都要改，结果 attribute_nodes
+  // 落地时只加了 lib.rs，这条断言就一直红着（18 vs 19）而没人注意。改为清单为唯一真源，
+  // 条数由清单派生，另加一条「无重复」断言补回条数原本守的那个洞。
+  const EXPECTED_COMMANDS = [
+    "scan_clean",
+    "clean",
+    "cancel_scan",
+    "scan_purge",
+    "purge",
+    "scan_uninstall",
+    "resolve_leftovers",
+    "uninstall",
+    "analyze",
+    "classify_marked",
+    "attribute_nodes",
+    "large_files",
+    "delete_marked",
+    "scan_orphans",
+    "clean_orphans",
+    "check_fda",
+    "open_fda_settings",
+    "open_trash",
+    "undo",
+    "reveal_in_finder",
+  ];
+
+  it("Rust 注册表与预期命令清单完全一致（无缺失、无多余、无重复）", () => {
+    expect(new Set(registered)).toEqual(new Set(EXPECTED_COMMANDS));
+    expect(registered.length).toBe(EXPECTED_COMMANDS.length);
+    expect(new Set(registered).size).toBe(registered.length);
   });
 
   it("前端 invoke 命令集合与 Rust 注册表完全相等（无缺失、无多余、无拼错）", () => {
