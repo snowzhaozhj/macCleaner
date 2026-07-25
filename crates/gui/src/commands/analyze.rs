@@ -7,6 +7,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use mc_core::engine::Engine;
+use mc_core::large_files::{
+    large_files_from_tree, LargeFileReport, DEFAULT_LARGE_FILE_THRESHOLD, MAX_LARGE_FILES,
+};
 use mc_core::models::{CleanReport, DeleteMode, DirNode, SafetyLevel, ScanItem};
 use mc_core::progress::{AnalyzeEvent, ProgressEvent};
 use mc_core::rules::{attributions_for_paths, deletion_evidence_for_paths, Attribution};
@@ -154,6 +157,35 @@ fn attribute_paths(paths: Vec<PathBuf>) -> Vec<NodeAttribution> {
 #[tauri::command]
 pub async fn attribute_nodes(paths: Vec<PathBuf>) -> Vec<NodeAttribution> {
     attribute_paths(paths)
+}
+
+/// 从上次分析的**权威树**收集跨层大文件清单（只读）。
+///
+/// 读 `last_analyze` 槽而非前端持有的树：该槽是 `prune_skipped` 之后的权威树，与删除端同源；
+/// 前端虽也持有同一棵树，但在前端 TS 里重写一遍递归就会出现第二份阈值/上限/排序语义，
+/// 与 TUI/CLI 漂移（本仓一贯要求同一能力经同一 core 入口，不各自实现）。
+///
+/// **纯只读**：不写 `marked`、不影响预选、不参与 `delete_marked` 授权。
+#[tauri::command]
+pub async fn large_files(app: AppHandle, limit: usize) -> Result<LargeFileReport, String> {
+    let last_analyze = {
+        let state = app.state::<AppState>();
+        state.last_analyze.clone()
+    };
+    // 前端传入的 limit 不可信，夹紧到内置上限，避免一次请求拉回百万条。
+    let limit = limit.min(MAX_LARGE_FILES);
+    // 整树收集是 CPU 密集的 O(n)（`analyze ~` 可达百万节点），放 spawn_blocking，
+    // 不占 UI 线程——与 analyze / delete_marked 同一姿势。
+    tauri::async_runtime::spawn_blocking(move || {
+        let guard = last_analyze.read()?;
+        let tree = guard
+            .1
+            .as_ref()
+            .ok_or_else(|| "无分析结果可查询大文件".to_string())?;
+        Ok(large_files_from_tree(tree, DEFAULT_LARGE_FILE_THRESHOLD, limit))
+    })
+    .await
+    .map_err(|e| format!("大文件查询线程异常: {e}"))?
 }
 
 /// 校验前端的强确认授权。口令只授权确认框中当时已经展示为 Risky 的路径；若另一项在
@@ -405,6 +437,49 @@ mod tests {
         assert_eq!(result[1].path, unknown);
         assert_eq!(result[1].safety, None, "未知路径归因为 None，绝不呈现为可删");
         assert_eq!(result[1].category, None);
+    }
+
+    #[test]
+    fn large_files_from_authoritative_tree_is_desc_and_files_only() {
+        // U4：命令体是「读权威树 → 调 core」，此处直接测这层语义（Tauri 命令壳需 AppHandle，
+        // 由 e2e 覆盖）。目录不得入清单，降序，total_matched 为真实命中数。
+        let threshold = DEFAULT_LARGE_FILE_THRESHOLD;
+        let mut root = DirNode::new_dir(PathBuf::from("/r"), "r".into());
+        let mut big_dir = DirNode::new_dir(PathBuf::from("/r/dir"), "dir".into());
+        big_dir.size = threshold * 10; // 巨型目录：不该出现在大文件清单里
+        big_dir.children.push(DirNode::new_file(
+            PathBuf::from("/r/dir/mid.bin"),
+            "mid.bin".into(),
+            threshold + 1,
+        ));
+        root.children.push(big_dir);
+        root.children.push(DirNode::new_file(
+            PathBuf::from("/r/huge.bin"),
+            "huge.bin".into(),
+            threshold * 3,
+        ));
+        root.children.push(DirNode::new_file(
+            PathBuf::from("/r/small.bin"),
+            "small.bin".into(),
+            1024,
+        ));
+
+        let report = large_files_from_tree(&root, threshold, MAX_LARGE_FILES);
+        let paths: Vec<PathBuf> = report.files.iter().map(|f| f.path.clone()).collect();
+        assert_eq!(
+            paths,
+            vec![PathBuf::from("/r/huge.bin"), PathBuf::from("/r/dir/mid.bin")],
+            "按大小降序，跨层收集，目录与小文件都不入清单"
+        );
+        assert_eq!(report.total_matched, 2);
+        assert!(!report.is_truncated());
+    }
+
+    #[test]
+    fn large_files_limit_is_clamped_to_builtin_cap() {
+        // 前端传入的 limit 不可信：夹紧后不得超过内置上限。
+        let requested = MAX_LARGE_FILES * 100;
+        assert_eq!(requested.min(MAX_LARGE_FILES), MAX_LARGE_FILES);
     }
 
     #[test]

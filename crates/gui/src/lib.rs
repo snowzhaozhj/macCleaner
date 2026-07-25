@@ -88,6 +88,7 @@ pub fn run() {
             commands::analyze::analyze,
             commands::analyze::classify_marked,
             commands::analyze::attribute_nodes,
+            commands::analyze::large_files,
             commands::analyze::delete_marked,
             commands::orphans::scan_orphans,
             commands::orphans::clean_orphans,

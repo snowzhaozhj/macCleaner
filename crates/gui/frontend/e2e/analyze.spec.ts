@@ -13,6 +13,7 @@ import {
   cleanReport,
   pathSafety,
   nodeAttributions,
+  largeFileReport,
   FAKE_HOME,
 } from "./support/fixtures";
 
@@ -89,6 +90,94 @@ test("权限跳过状态隔离：重新分析无跳过项时旧提示消失", as
   await page.getByRole("button", { name: "重新分析" }).click();
   await expect(page.getByRole("checkbox", { name: "/Users/tester/Movies" })).toBeVisible();
   await expect(page.getByText(/因权限跳过/)).toHaveCount(0);
+});
+
+// ===== 大文件清单区块（跨层只读）=====
+
+const LARGE_FILES = [
+  { path: "/Users/tester/Library/Containers/app/Data/store.db", size: 900 * MB },
+  { path: "/Users/tester/Movies/x.mov", size: 300 * MB },
+];
+
+test("大文件清单：展开后按体积降序渲染，命中显示归因、未命中显示未识别", async ({ page }) => {
+  await gotoAnalyzeReady(page, {
+    ...defaultHandlers(),
+    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    large_files: { result: largeFileReport(LARGE_FILES) },
+    attribute_nodes: {
+      result: nodeAttributions(LARGE_FILES.map((f) => f.path), {
+        "/Users/tester/Movies/x.mov": { category: "影片", safety: "Risky" },
+      }),
+    },
+  });
+
+  const toggle = page.getByRole("button", { name: /大文件/ });
+  await toggle.click();
+
+  await expect(page.getByTitle(LARGE_FILES[0].path)).toBeVisible();
+  await expect(page.getByTitle(LARGE_FILES[1].path)).toBeVisible();
+  // 命中项显示分类名；未命中项显示中性「未识别」。
+  await expect(page.getByText("影片")).toBeVisible();
+  await expect(page.getByText("未识别").first()).toBeVisible();
+
+  const call = await lastCall(page, "large_files");
+  expect(call?.args.limit).toBe(200);
+});
+
+test("大文件清单：未展开时不调 large_files（惰性），行内高亮不依赖它", async ({ page }) => {
+  await gotoAnalyzeReady(page, {
+    ...defaultHandlers(),
+    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    large_files: { result: largeFileReport(LARGE_FILES) },
+  });
+
+  // ready 相位已渲染完树（行内 ⚠ 高亮依赖前端常量而非后端回传阈值，故此刻已生效）。
+  await expect(page.getByRole("checkbox", { name: "/Users/tester/big.zip" })).toBeVisible();
+  expect(await callsFor(page, "large_files")).toHaveLength(0);
+});
+
+test("大文件清单只读：点击行不产生标记、不触发分级回查", async ({ page }) => {
+  await gotoAnalyzeReady(page, {
+    ...defaultHandlers(),
+    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    large_files: { result: largeFileReport(LARGE_FILES) },
+  });
+
+  await page.getByRole("button", { name: /大文件/ }).click();
+  const row = page.getByTitle(LARGE_FILES[0].path);
+  await expect(row).toBeVisible();
+  await row.click();
+
+  // 清单里没有复选框，点击也不该借道任何标记路径：标记计数仍为 0、删除按钮仍禁用、
+  // 且未发起任何分级回查（分级回查是删除授权链的第一步）。
+  await expect(page.getByText(/已标记 0 项/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "删除标记" })).toBeDisabled();
+  expect(await callsFor(page, "classify_marked")).toHaveLength(0);
+});
+
+test("大文件清单：截断时披露真实总数，未截断时不显示", async ({ page }) => {
+  await gotoAnalyzeReady(page, {
+    ...defaultHandlers(),
+    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    large_files: { result: largeFileReport(LARGE_FILES, 57) },
+  });
+
+  await page.getByRole("button", { name: /大文件/ }).click();
+  await expect(
+    page.getByRole("button", { name: /共 57 项（显示最大 2）/ }),
+  ).toBeVisible();
+});
+
+test("大文件清单：空清单显示中性空态而非错误", async ({ page }) => {
+  await gotoAnalyzeReady(page, {
+    ...defaultHandlers(),
+    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    large_files: { result: largeFileReport([]) },
+  });
+
+  await page.getByRole("button", { name: /大文件/ }).click();
+  await expect(page.getByText(/未发现超过 .* 的文件/)).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
 });
 
 test("标记已知 Safe 项→分级与证据回查→删除：参数精确且无需口令", async ({ page }) => {

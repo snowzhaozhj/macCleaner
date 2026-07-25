@@ -316,6 +316,31 @@ export function attributeNodes(paths: string[]): Promise<NodeAttribution[]> {
   return invoke<NodeAttribution[]>("attribute_nodes", { paths });
 }
 
+/** 一个超阈值大文件（只含路径与字节数——不含任何安全/预选语义）。 */
+export type LargeFile = {
+  path: string;
+  size: number;
+};
+
+/**
+ * 跨层大文件清单。`total_matched` 是**未截断**的真实命中数：
+ * `total_matched > files.length` 即被 limit 截断，UI 必须显式披露，杜绝静默截断。
+ * `threshold` 由后端回传，供文案渲染（行内高亮的阈值另有静态守卫，见 LARGE_FILE）。
+ */
+export type LargeFileReport = {
+  files: LargeFile[];
+  total_matched: number;
+  threshold: number;
+};
+
+/**
+ * 查询上次分析的跨层大文件清单。**纯只读**：不写标记、不影响预选、不参与删除授权。
+ * 后端从 last_analyze 权威树 + core 收集器取数，与 CLI/TUI 同一语义源。
+ */
+export function largeFiles(limit: number): Promise<LargeFileReport> {
+  return invoke<LargeFileReport>("large_files", { limit });
+}
+
 /**
  * 删除 analyze 中标记的路径（恒移废纸篓）。
  * `confirmToken`：含 Risky 项时须传用户输入的确认口令，后端二次校验（防绕过 type-to-confirm）。
