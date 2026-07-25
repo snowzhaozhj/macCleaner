@@ -4,6 +4,7 @@ pub mod results;
 pub mod confirm;
 pub mod analyzer;
 pub mod chrome;
+pub mod large_files;
 pub mod rows;
 pub mod text;
 
@@ -26,6 +27,11 @@ pub fn draw(f: &mut Frame, app: &App) {
     // 删除确认覆盖层叠加在当前界面之上（Results 与 Analyzer 共用）
     if app.confirm_delete.is_some() {
         confirm::draw(f, app);
+    }
+
+    // 大文件清单面板叠加在 Analyze 之上（只读），位置与帮助覆盖层同层
+    if app.large_files.is_some() {
+        large_files::draw(f, app);
     }
 
     // 帮助覆盖层叠加在任意界面之上

@@ -11,7 +11,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use ratatui::Frame;
-const LARGE_FILE_THRESHOLD: u64 = 100 * 1024 * 1024;
+/// 行内大文件高亮阈值——引用 core 单一真源，与大文件清单面板同口径（改一处三面一致）。
+const LARGE_FILE_THRESHOLD: u64 = mc_core::large_files::DEFAULT_LARGE_FILE_THRESHOLD;
 /// 归因列宽（字形 + 空格 + 分类名裁剪宽度）。命中显示 `● Node.js`，未命中留空。
 const ATTRIBUTION_COL_WIDTH: usize = 12;
 

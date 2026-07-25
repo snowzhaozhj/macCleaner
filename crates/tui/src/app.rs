@@ -1,3 +1,4 @@
+use mc_core::large_files::LargeFileReport;
 use mc_core::models::{CleanReport, DirNode, SafetyLevel, ScanResult};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -115,6 +116,8 @@ pub struct App {
     /// `Analyzing` 后再经 `start_cleaning_from_analyzer` 执行。`Some` 即表示本次 finalize
     /// 是为删除而来。
     pub pending_analyzer_delete: Option<PendingAnalyzerDelete>,
+    /// 大文件清单面板（只读模态覆盖层）；`Some` 即面板打开。见 [`LargeFilePanel`]。
+    pub large_files: Option<LargeFilePanel>,
 }
 
 impl App {
@@ -144,6 +147,7 @@ impl App {
             status_message: None,
             pending_leave: false,
             pending_analyzer_delete: None,
+            large_files: None,
         }
     }
 
@@ -598,6 +602,50 @@ impl App {
             }
         }
         out
+    }
+}
+
+/// 大文件清单面板：Analyze 浏览态的**只读**模态覆盖层，跨层回答「哪个单文件最大」。
+///
+/// 持有 [`LargeFileReport`] 的**值快照**而非树引用：进入面板时对当前树收集一次，面板内不随
+/// 增量流刷新。理由是渲染层已专门做过「只为可见行构建 `ListItem`」的 O(visible) 优化，在它
+/// 旁边放一个每帧对整树 O(n) 递归会直接掉帧；按值快照同时让面板与流式重排彻底解耦。
+/// 代价是内容不实时——`AnalyzingLive` 下用 `at_file_count` 在标题标注快照时点，关闭再打开即刷新。
+///
+/// **纯只读**：面板不写 `marked`、不参与预选、不提供删除入口。
+pub struct LargeFilePanel {
+    pub report: LargeFileReport,
+    /// 清单内的光标（显示序 = 存储序，报告本身已降序，无置换层）。
+    pub cursor: usize,
+    /// 快照时已发现的文件数；`None` 表示快照自已 finalize 的完整树（无需标注时点）。
+    pub at_file_count: Option<u64>,
+}
+
+impl LargeFilePanel {
+    pub fn new(report: LargeFileReport, at_file_count: Option<u64>) -> Self {
+        Self { report, cursor: 0, at_file_count }
+    }
+
+    fn len(&self) -> usize {
+        self.report.files.len()
+    }
+
+    pub fn cursor_up(&mut self, step: usize) {
+        self.cursor = self.cursor.saturating_sub(step);
+    }
+
+    pub fn cursor_down(&mut self, step: usize) {
+        // 空清单时 len()-1 会下溢，故先经 saturating_sub 取上界再 min。
+        let last = self.len().saturating_sub(1);
+        self.cursor = (self.cursor + step).min(last);
+    }
+
+    pub fn cursor_top(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn cursor_bottom(&mut self) {
+        self.cursor = self.len().saturating_sub(1);
     }
 }
 
