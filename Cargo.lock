@@ -2474,6 +2474,7 @@ dependencies = [
  "mc-core",
  "mc-tui",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]
