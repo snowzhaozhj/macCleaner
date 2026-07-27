@@ -28,6 +28,26 @@ function sampleTree() {
         children: [dirNode("/Users/tester/Movies/x.mov", "x.mov", 300 * MB, { is_file: true })],
       }),
       dirNode("/Users/tester/big.zip", "big.zip", 200 * MB, { is_file: true }),
+      // 深层大文件（4 层）：清单与树同源于后端那一棵树，故清单里列出的路径必须真在树里
+      // ——跳转与「已删项过滤」都按这条链解析，fixture 若造一个树里没有的路径就测不到真东西。
+      dirNode("/Users/tester/Library/Containers", "Containers", 900 * MB, {
+        children: [
+          dirNode("/Users/tester/Library/Containers/app", "app", 900 * MB, {
+            children: [
+              dirNode("/Users/tester/Library/Containers/app/Data", "Data", 900 * MB, {
+                children: [
+                  dirNode(
+                    "/Users/tester/Library/Containers/app/Data/store.db",
+                    "store.db",
+                    900 * MB,
+                    { is_file: true },
+                  ),
+                ],
+              }),
+            ],
+          }),
+        ],
+      }),
       dirNode("/Users/tester/Library/Caches", "Caches", 100 * MB),
       dirNode("/Users/tester/Library/Developer/Xcode/Archives", "Archives", 100 * MB),
       dirNode("/Users/tester/Documents", "Documents", 100 * MB),
@@ -215,6 +235,188 @@ test("大文件清单：空清单显示中性空态而非错误", async ({ page 
   await page.getByRole("button", { name: /大文件/ }).click();
   await expect(page.getByText(/未发现超过 .* 的文件/)).toBeVisible();
   await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+// ===== 从清单跳转到树中所在层（U6/U7，只读导航）=====
+
+/** 深层大文件：/Users/tester/Library/Containers/app/Data/store.db（清单首项）。 */
+const DEEP_BIG = LARGE_FILES[0].path;
+
+async function openLargeFiles(page: import("@playwright/test").Page) {
+  await page.getByRole("button", { name: /大文件/ }).click();
+  await expect(page.getByTestId(`jump-${DEEP_BIG}`)).toBeVisible();
+}
+
+test("清单跳转：面包屑走到目标所在层，目标行获得高亮", async ({ page }) => {
+  await gotoAnalyzeReady(page, {
+    ...defaultHandlers(),
+    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    large_files: { result: largeFileReport(LARGE_FILES) },
+  });
+
+  await openLargeFiles(page);
+  await page.getByTestId(`jump-${DEEP_BIG}`).click();
+
+  // 导航切到 Data 层：目标行出现在树里（此前它在 4 层之下，根层看不到）。
+  const targetRow = page.locator(`[data-node-path="${DEEP_BIG}"]`);
+  await expect(targetRow).toBeVisible();
+  await expect(targetRow).toHaveClass(/jumped/);
+  // 面包屑走到目标所在层（Data 是当前层，故它出现在面包屑上）。
+  await expect(page.getByRole("button", { name: "Data", exact: true })).toBeVisible();
+});
+
+test("清单跳转：区块保持展开，来源行标出「当前」", async ({ page }) => {
+  await gotoAnalyzeReady(page, {
+    ...defaultHandlers(),
+    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    large_files: { result: largeFileReport(LARGE_FILES) },
+  });
+
+  await openLargeFiles(page);
+  await page.getByTestId(`jump-${DEEP_BIG}`).click();
+
+  // 清单是可反复取用的待办队列（KD1）：跳完不折叠，取回成本为零。
+  await expect(page.getByTestId(`jump-${DEEP_BIG}`)).toBeVisible();
+  // 来源行标记让连续处理看得出进度（R9）。
+  await expect(page.getByTestId("jump-current")).toHaveCount(1);
+});
+
+test("清单跳转：目标不在前端树中的行被过滤掉，不给出会失败的入口", async ({ page }) => {
+  // R13 与 KTD7 在 GUI 上叠在了一起：过滤（U7）与跳转失败提示（U6）用的是**同一个**判据
+  // （`existsInTree`），故被过滤掉的行根本不会渲染出跳转按钮——失败提示因此是防御性兜底
+  // （props 契约变化 / 未来出现第二种失效原因时才可见），不是稳态可达路径。
+  // 这里锚定用户实际看到的行为：会失败的入口压根不出现，比"点了才告诉你不行"更强。
+  const ghost = "/Users/tester/Ghost/gone.bin";
+  await gotoAnalyzeReady(page, {
+    ...defaultHandlers(),
+    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    large_files: {
+      result: largeFileReport([{ path: ghost, size: 900 * MB }, LARGE_FILES[0]]),
+    },
+  });
+
+  await page.getByRole("button", { name: /大文件/ }).click();
+  // 树里真实存在的那一项照常可跳；树里没有的 ghost 行不出现。
+  await expect(page.getByTestId(`jump-${DEEP_BIG}`)).toBeVisible();
+  await expect(page.getByTestId(`jump-${ghost}`)).toHaveCount(0);
+  await expect(page.getByText(ghost)).toHaveCount(0);
+  // 导航一字不改：仍在根层，没有任何行被高亮。
+  await expect(page.getByRole("checkbox", { name: "/Users/tester/Movies" })).toBeVisible();
+  await expect(page.locator("li.node.jumped")).toHaveCount(0);
+});
+
+test("清单跳转：目标已在当前层时只高亮，不改变层级", async ({ page }) => {
+  // big.zip 是根的直接子项：跳它应留在根层（祖先链为空）。
+  const rootLevelBig = "/Users/tester/big.zip";
+  await gotoAnalyzeReady(page, {
+    ...defaultHandlers(),
+    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    large_files: { result: largeFileReport([{ path: rootLevelBig, size: 200 * MB }]) },
+  });
+
+  await page.getByRole("button", { name: /大文件/ }).click();
+  await page.getByTestId(`jump-${rootLevelBig}`).click();
+
+  const targetRow = page.locator(`[data-node-path="${rootLevelBig}"]`);
+  await expect(targetRow).toHaveClass(/jumped/);
+  // 仍在根层：同层的 Movies 依然可见，面包屑没有多出层级。
+  await expect(page.getByRole("checkbox", { name: "/Users/tester/Movies" })).toBeVisible();
+  await expect(page.getByTestId("jump-error")).toHaveCount(0);
+});
+
+test("清单跳转：再次导航后高亮消失", async ({ page }) => {
+  await gotoAnalyzeReady(page, {
+    ...defaultHandlers(),
+    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    large_files: { result: largeFileReport(LARGE_FILES) },
+  });
+
+  await openLargeFiles(page);
+  await page.getByTestId(`jump-${DEEP_BIG}`).click();
+  await expect(page.locator("li.node.jumped")).toHaveCount(1);
+
+  // 点面包屑回根层：用户已离开落点，高亮再留着就是误导（KTD5）。
+  await page.getByRole("button", { name: "tester", exact: true }).click();
+  await expect(page.locator("li.node.jumped")).toHaveCount(0);
+  await expect(page.getByTestId("jump-current")).toHaveCount(0);
+});
+
+test("清单跳转只读：跳转不写标记、不触发分级回查", async ({ page }) => {
+  // 跳转是本轮唯一新增的清单控件，只读边界不得因它松动（R5/R15）。
+  await gotoAnalyzeReady(page, {
+    ...defaultHandlers(),
+    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    large_files: { result: largeFileReport(LARGE_FILES) },
+  });
+
+  await openLargeFiles(page);
+  await page.getByTestId(`jump-${DEEP_BIG}`).click();
+
+  await expect(page.getByText(/已标记 0 项/)).toBeVisible();
+  await expect(page.getByRole("button", { name: "删除标记" })).toBeDisabled();
+  expect(await callsFor(page, "classify_marked")).toHaveLength(0);
+  // 清单**区块内**仍无复选框（控件层护栏，R15）。注意不能对整页断言：跳转后目标在树里
+  // 就该有复选框——那正是跳转的目的（把它送到可标记位置），断言整页反而会否掉正确行为。
+  await expect(
+    page.getByRole("list", { name: "大文件清单" }).getByRole("checkbox"),
+  ).toHaveCount(0);
+});
+
+test("删除后清单不再列出已删项，条目数随之减少", async ({ page }) => {
+  // 后端 last_analyze 槽删除后不回剪，故重取仍带着已删文件；前端按自己的树过滤（KTD7）。
+  const target = "/Users/tester/Movies/x.mov";
+  await gotoAnalyzeReady(page, {
+    ...defaultHandlers(),
+    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    large_files: { result: largeFileReport(LARGE_FILES) },
+    classify_marked: { result: pathSafety([target]) },
+    delete_marked: {
+      events: cleanStream([target], 300 * MB),
+      result: cleanReport([target], 300 * MB),
+    },
+  });
+
+  await openLargeFiles(page);
+  // 两项都在（x.mov 在 Movies 层，store.db 在深层）。
+  await expect(page.getByRole("button", { name: /· 2 项/ })).toBeVisible();
+
+  // 进 Movies 层标记 x.mov 并删除。
+  await page.getByRole("button", { name: "进入 Movies" }).click();
+  await page.getByRole("checkbox", { name: target }).check();
+  await page.getByRole("button", { name: "删除标记" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "删除" }).click();
+
+  // 清单重取后按前端树过滤：已删的 x.mov 不再出现，计数从 2 降到 1。
+  await expect(page.getByRole("button", { name: /· 1 项/ })).toBeVisible();
+  await expect(page.getByTestId(`jump-${target}`)).toHaveCount(0);
+  await expect(page.getByTestId(`jump-${DEEP_BIG}`)).toBeVisible();
+});
+
+test("删除后清单重取失败：沿用错误分支，不把已展示的清单顶掉", async ({ page }) => {
+  const target = "/Users/tester/Movies/x.mov";
+  await gotoAnalyzeReady(page, {
+    ...defaultHandlers(),
+    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    // 首次展开成功，删除后的重取失败。
+    large_files: {
+      sequence: [{ result: largeFileReport(LARGE_FILES) }, { error: "清单后端挂了" }],
+    },
+    classify_marked: { result: pathSafety([target]) },
+    delete_marked: {
+      events: cleanStream([target], 300 * MB),
+      result: cleanReport([target], 300 * MB),
+    },
+  });
+
+  await openLargeFiles(page);
+  await page.getByRole("button", { name: "进入 Movies" }).click();
+  await page.getByRole("checkbox", { name: target }).check();
+  await page.getByRole("button", { name: "删除标记" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "删除" }).click();
+
+  // 报错，但上一次拿到的清单仍在（失败不该让用户白丢一屏信息）。
+  await expect(page.getByText(/大文件查询失败/)).toBeVisible();
+  await expect(page.getByTestId(`jump-${DEEP_BIG}`)).toBeVisible();
 });
 
 test("标记已知 Safe 项→分级与证据回查→删除：参数精确且无需口令", async ({ page }) => {
