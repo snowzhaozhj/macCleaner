@@ -1607,6 +1607,72 @@ mod tests {
     }
 
     #[test]
+    fn settled_jump_lands_on_storage_index_after_delete_broke_desc_order() {
+        // 回归（评审 P1）：稳定态的 cursor 是**存储**索引（`draw` 用 sorted=false 走恒等序，
+        // `Space`/`Enter` 也按 `children.get(cursor)` 取值）。而"finalize 后 children 恒降序"
+        // 这个前提会被删除打破——`prune_paths` 剪枝后重算各层 size 但**不重排**。此后若跳转
+        // 仍按显示序给 cursor，就会落在错行、高亮错行、`Space` 标记到错误路径（正是当年
+        // 一刀切封锁「按位置标记」的那个误删形态）。
+        use crate::analyzer_ops::restore_analyzer_after_delete;
+        use std::sync::Arc;
+
+        // 初始降序：first(BIG*3) 在存储 0，second(BIG*2) 在存储 1。
+        let mut first = DirNode::new_dir(PathBuf::from("/r/first"), "first".into());
+        first.children = vec![DirNode::new_file(
+            PathBuf::from("/r/first/inner.bin"),
+            "inner.bin".into(),
+            BIG * 3,
+        )];
+        first.size = BIG * 3;
+        let second = DirNode::new_file(PathBuf::from("/r/second.bin"), "second.bin".into(), BIG * 2);
+        let mut root = DirNode::new_dir(PathBuf::from("/r"), "r".into());
+        root.size = BIG * 5;
+        root.children = vec![first, second];
+
+        // 删掉 first 里的内容 → first.size 归零，存储序 [first(0), second(BIG*2)] 已非降序。
+        let mut app = App::new();
+        restore_analyzer_after_delete(
+            &mut app,
+            crate::app::AnalyzerReturn {
+                tree: Arc::new(root),
+                nav_path: Vec::new(),
+                cursor: 0,
+                cursor_stack: Vec::new(),
+                deleted: vec![PathBuf::from("/r/first/inner.bin")],
+                from_live: false,
+            },
+            BIG * 3,
+            1,
+            &[PathBuf::from("/r/first/inner.bin")],
+        );
+
+        press(&mut app, KeyCode::Char('F'));
+        press(&mut app, KeyCode::Enter); // 清单只剩 second.bin（唯一超阈值项）
+        let (nav, cursor) = nav_of(&app);
+        assert!(nav.is_empty(), "second.bin 是根的直接子项，层级不变");
+
+        // 关键断言：稳定态按存储索引取值，故 cursor 必须是 second.bin 的**存储**索引 1，
+        // 而不是它此刻的显示序 0（size 重算后它才是最大的那一项）。
+        let target = PathBuf::from("/r/second.bin");
+        let AppState::Analyzing { tree_root, .. } = &app.state else {
+            panic!("应为 Analyzing 态");
+        };
+        assert_eq!(
+            tree_root.children.get(cursor).map(|c| c.path.clone()),
+            Some(target.clone()),
+            "稳定态 cursor 必须能按存储索引取回目标本身"
+        );
+
+        // 端到端证明：这个位置上按 Space 标记到的就是目标，而不是隔壁那一项。
+        press(&mut app, KeyCode::Char(' '));
+        assert!(app.marked.contains(&target), "标记应落在跳转目标上");
+        assert!(
+            !app.marked.contains(&PathBuf::from("/r/first")),
+            "不得误标显示序同位置的其他项"
+        );
+    }
+
+    #[test]
     fn enter_on_target_in_current_level_only_moves_cursor() {
         // AE5/R3：目标已在当前层 → 只移光标，nav_path 与层级不变。
         let mut app = live_app(vec![
@@ -1711,6 +1777,36 @@ mod tests {
         let panel = app.large_files.as_ref().unwrap();
         assert_eq!(panel.report.files.len(), 1);
         assert_eq!(panel.cursor, 0, "只剩一项时光标应夹到 0");
+    }
+
+    #[test]
+    fn successful_jump_clears_stale_failure_message() {
+        // 评审发现：先对陈旧项 Enter（失败并写提示）、再对有效项 Enter（成功切层），
+        // 若不清提示，屏上会挂着"未跳转"与已经切层的界面自相矛盾。
+        let mut app = live_app(vec![
+            DirNode::new_file(PathBuf::from("/r/a.bin"), "a.bin".into(), BIG * 3),
+            DirNode::new_file(PathBuf::from("/r/b.bin"), "b.bin".into(), BIG * 2),
+        ]);
+        press(&mut app, KeyCode::Char('F'));
+        // 先把 a.bin 从树里摘掉，令清单首项跳转失败。
+        if let AppState::AnalyzingLive { tree_root, .. } = &mut app.state {
+            tree_root.children.retain(|c| c.name != "a.bin");
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            app.status_message.is_some(),
+            "前置条件：对陈旧项跳转应留下说明"
+        );
+
+        // 面板仍开着，移到仍存在的 b.bin 再跳一次 —— 这次应成功且清掉旧提示。
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.large_files.is_none(), "本次应跳转成功并关闭面板");
+        assert!(
+            app.status_message.is_none(),
+            "跳转成功必须清掉上一次的失败提示，实际：{:?}",
+            app.status_message
+        );
     }
 
     #[test]

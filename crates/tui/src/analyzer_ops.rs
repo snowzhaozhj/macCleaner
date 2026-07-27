@@ -84,21 +84,16 @@ pub(crate) fn restore_analyzer_after_delete(
     } else {
         ""
     };
-    if failed > 0 {
-        app.status_message = Some(format!(
-            "已删除 {} 项，释放 {}；{} 项失败，仍保留{}",
-            count,
-            format_size(freed, DECIMAL),
-            failed,
-            back_to_root
-        ));
-        return;
-    }
+    // 失败说明与回根层说明都只是**追加**在同一条基础文案后的补充句，故基础文案只写一次：
+    // 此前两条 format! 各写一遍"已删除 N 项，释放 X"，改一处忘一处就会让两条路径措辞漂移。
+    let failure_note = if failed > 0 {
+        format!("；{failed} 项失败，仍保留")
+    } else {
+        String::new()
+    };
     app.status_message = Some(format!(
-        "已删除 {} 项，释放 {}{}",
-        count,
-        format_size(freed, DECIMAL),
-        back_to_root
+        "已删除 {count} 项，释放 {}{failure_note}{back_to_root}",
+        format_size(freed, DECIMAL)
     ));
 }
 
@@ -163,27 +158,39 @@ pub(crate) fn clamp_nav_after_prune(
     *cursor = if len == 0 { 0 } else { (*cursor).min(len - 1) };
 }
 
-/// 一次跳转解析出的导航坐标：`nav_path` 是**存储**索引链，`cursor_stack`/`cursor` 是**显示**序。
+/// 一次跳转解析出的导航坐标：`nav_path` 是**存储**索引链，`cursor_stack`/`cursor` 与
+/// 目标态的渲染坐标系一致（见 [`resolve_nav_to_path`] 的 `display_order`）。
 ///
 /// 两套坐标混在同一结构里是刻意的——调用方要一次性把三者写进 `AppState`，
-/// 分开返回反而更容易只写一半（存储序与显示序必须同时落地才自洽）。
+/// 分开返回反而更容易只写一半（存储序与光标坐标必须同时落地才自洽）。
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct NavTarget {
     /// 目标**所在层**的存储索引链（不含目标本身）
     pub nav_path: Vec<usize>,
-    /// 逐层下降时经过项的显示序（供 Backspace 逐层回退落回原项，R4）
+    /// 逐层下降时经过项的光标坐标（供 Backspace 逐层回退落回原项，R4）
     pub cursor_stack: Vec<usize>,
-    /// 目标在其所在层的显示序
+    /// 目标在其所在层的光标坐标
     pub cursor: usize,
 }
 
 /// 绝对路径 → 导航坐标（U1）。任一层匹配不到即返回 `None`，**绝不返回部分链**（KD7/KTD8）：
 /// 落在一个不是目标的层比不动更危险——用户会以为屏上就是那个 12 GB 文件所在处。
 ///
-/// 两态共用这一条翻译（KTD1）：`finalize` 已把 children 按体积降序排好，稳定态下
-/// `size_desc_order` 退化为恒等置换，故无需为 `Analyzing`/`AnalyzingLive` 各写一份。
+/// `display_order` 必须与**目标态渲染时用的坐标系**一致（`render_children_list` 的 `sorted`）：
+/// - `AnalyzingLive` → `true`：渲染按体积降序置换，cursor 是显示序。
+/// - `Analyzing` → `false`：渲染走恒等序（`draw` 传 `sorted: false`），cursor 就是存储索引。
+///
+/// 曾经这里一律返回显示序，理由是"`finalize` 已按体积降序排好，稳定态置换退化为恒等"。
+/// 那个前提**会被删除打破**：`prune_paths` 剪枝后重算各层 size 但不重排，此后存储序不再
+/// 降序，于是跳转落错行、`Space` 标记到错误路径（评审 P1，见 lib.rs 的
+/// `settled_jump_lands_on_storage_index_after_delete_broke_desc_order`）。教训是"排序过"
+/// 是**时点**性质而非状态不变量，故坐标系改为由调用方按态显式指定，不再依赖那条假设。
 /// 遍历用显式循环而非语言递归，深链（500 层）不爆栈。
-pub(crate) fn resolve_nav_to_path(root: &DirNode, target: &Path) -> Option<NavTarget> {
+pub(crate) fn resolve_nav_to_path(
+    root: &DirNode,
+    target: &Path,
+    display_order: bool,
+) -> Option<NavTarget> {
     // 目标须在根之下：根本身不是可定位的"行"（它是当前层容器而非层内项）。
     let rel = target.strip_prefix(&root.path).ok()?;
     let mut node = root;
@@ -196,10 +203,14 @@ pub(crate) fn resolve_nav_to_path(root: &DirNode, target: &Path) -> Option<NavTa
         walked.push(seg);
         // 按**路径**而非文件名匹配：同名兄弟不存在，但路径是权威且与清单同口径。
         let stored = node.children.iter().position(|c| c.path == walked)?;
-        let display = crate::ui::analyzer::display_index_of(&node.children, stored)?;
+        let cursor = if display_order {
+            crate::ui::analyzer::display_index_of(&node.children, stored)?
+        } else {
+            stored
+        };
         if segments.peek().is_none() {
             // 末段即目标：它是所在层的一行，不入 nav_path。
-            return Some(NavTarget { nav_path, cursor_stack, cursor: display });
+            return Some(NavTarget { nav_path, cursor_stack, cursor });
         }
         // 中间段必须是可下钻的目录，否则这条链在树里不成立。
         let child = node.children.get(stored)?;
@@ -207,11 +218,26 @@ pub(crate) fn resolve_nav_to_path(root: &DirNode, target: &Path) -> Option<NavTa
             return None;
         }
         nav_path.push(stored);
-        cursor_stack.push(display);
+        cursor_stack.push(cursor);
         node = child;
     }
     // rel 为空（target == root）：根不是层内项，无落点。
     None
+}
+
+/// 两个分析态（`Analyzing` 稳定态 / `AnalyzingLive` 建树中）当下的树，及其**光标坐标系**
+/// （`true` = 显示序，与该态 `render_children_list` 的 `sorted` 参数同源）；其余状态为 `None`。
+///
+/// 把"取当前分析树"与"该态的光标坐标系"绑成同一次返回，是为了让两者无法漂移：
+/// 若取树一处、判坐标系另一处，改一个忘一个就又回到评审 P1 那个错配。
+fn analyze_tree(state: &AppState) -> Option<(&DirNode, bool)> {
+    match state {
+        // 稳定态渲染走恒等序（`ui::analyzer::draw` 传 sorted: false）→ cursor 即存储索引。
+        AppState::Analyzing { tree_root, .. } => Some((tree_root.as_ref(), false)),
+        // live 态渲染按体积降序置换（`draw_live` 传 sorted: true）→ cursor 是显示序。
+        AppState::AnalyzingLive { tree_root, .. } => Some((tree_root, true)),
+        _ => None,
+    }
 }
 
 /// 打开大文件清单面板：对当前树**收集一次快照**存入 `App.large_files`。
@@ -220,31 +246,29 @@ pub(crate) fn resolve_nav_to_path(root: &DirNode, target: &Path) -> Option<NavTa
 /// 按值快照也让面板与增量流的实时重排彻底解耦（不持树引用、不依赖 children 索引）。
 /// `at_file_count` 仅在 `AnalyzingLive`（树仍在生长）时给出，用于在标题标注快照时点。
 pub(crate) fn open_large_files_panel(app: &mut App) {
-    let snapshot = match &app.state {
-        AppState::Analyzing { tree_root, .. } => Some((
-            large_files_from_tree(tree_root, DEFAULT_LARGE_FILE_THRESHOLD, MAX_LARGE_FILES),
-            None,
-        )),
-        AppState::AnalyzingLive { tree_root, file_count, .. } => Some((
-            large_files_from_tree(tree_root, DEFAULT_LARGE_FILE_THRESHOLD, MAX_LARGE_FILES),
-            Some(*file_count),
-        )),
+    // 面板只需要树本身，坐标系与它无关（清单是自带降序的独立快照，无置换层）。
+    let Some((tree_root, _)) = analyze_tree(&app.state) else {
+        return;
+    };
+    let report = large_files_from_tree(tree_root, DEFAULT_LARGE_FILE_THRESHOLD, MAX_LARGE_FILES);
+    let at_file_count = match &app.state {
+        AppState::AnalyzingLive { file_count, .. } => Some(*file_count),
         _ => None,
     };
-    if let Some((report, at_file_count)) = snapshot {
-        let mut panel = LargeFilePanel::new(report, at_file_count);
-        // 回程锚点（KTD4/R8）：先按路径在**新**快照里找，找不到（多半刚被删掉）再 clamp
-        // 到当时的索引——落在原位置的相邻项，而不是默默回到第一行让用户重新找位置。
-        if let Some((path, idx)) = &app.large_files_anchor {
-            panel.cursor = panel
-                .report
-                .files
-                .iter()
-                .position(|f| &f.path == path)
-                .unwrap_or_else(|| idx.min(&panel.report.files.len().saturating_sub(1)).to_owned());
-        }
-        app.large_files = Some(panel);
+
+    let mut panel = LargeFilePanel::new(report, at_file_count);
+    // 回程锚点（KTD4/R8）：先按路径在**新**快照里找，找不到（多半刚被删掉）再 clamp
+    // 到当时的索引——落在原位置的相邻项，而不是默默回到第一行让用户重新找位置。
+    if let Some((path, idx)) = &app.large_files_anchor {
+        let last_row = panel.report.files.len().saturating_sub(1);
+        panel.cursor = panel
+            .report
+            .files
+            .iter()
+            .position(|f| &f.path == path)
+            .unwrap_or_else(|| (*idx).min(last_row));
     }
+    app.large_files = Some(panel);
 }
 
 /// 从大文件清单跳转到目标文件在树中所在层（U3）。
@@ -263,12 +287,10 @@ pub(crate) fn jump_from_large_files(app: &mut App) -> bool {
     };
     let anchor = (target.clone(), panel.cursor);
 
-    let resolved = match &app.state {
-        AppState::Analyzing { tree_root, .. } => resolve_nav_to_path(tree_root, &target),
-        AppState::AnalyzingLive { tree_root, .. } => resolve_nav_to_path(tree_root, &target),
-        _ => return false,
+    let Some((tree_root, display_order)) = analyze_tree(&app.state) else {
+        return false;
     };
-    let Some(nav) = resolved else {
+    let Some(nav) = resolve_nav_to_path(tree_root, &target, display_order) else {
         // 保留面板：用户还要继续处理清单里的下一项（KD1）。
         app.status_message = Some(format!(
             "{} 已不在当前分析树中（可能已删除），未跳转",
@@ -277,11 +299,12 @@ pub(crate) fn jump_from_large_files(app: &mut App) -> bool {
         return false;
     };
 
-    match &mut app.state {
+    // 两态各自先处理"只有自己有"的字段，再把三元导航坐标交给**同一处**写入：
+    // `NavTarget` 的三个字段必须同时落地才自洽（存储序 nav_path 与显示序 cursor/cursor_stack
+    // 属于两套坐标系），分两条分支各写一遍就给"只写一半"留了口子。
+    let (nav_path, cursor_stack, cursor) = match &mut app.state {
         AppState::Analyzing { nav_path, cursor, cursor_stack, .. } => {
-            *nav_path = nav.nav_path;
-            *cursor_stack = nav.cursor_stack;
-            *cursor = nav.cursor;
+            (nav_path, cursor_stack, cursor)
         }
         AppState::AnalyzingLive {
             nav_path,
@@ -291,18 +314,24 @@ pub(crate) fn jump_from_large_files(app: &mut App) -> bool {
             pinned_path,
             ..
         } => {
-            *nav_path = nav.nav_path;
-            *cursor_stack = nav.cursor_stack;
-            *cursor = nav.cursor;
             // 跳转即视为手动导航（KTD3）：否则 follow-largest 会立刻把光标抢回显示序 0。
             *user_navigated = true;
             // 扫描期钉住目标（KD2/R11）：列表仍在实时重排，只定位一次会被长大的兄弟挤开。
             *pinned_path = Some(target);
+            (nav_path, cursor_stack, cursor)
         }
         _ => return false,
-    }
+    };
+    *nav_path = nav.nav_path;
+    *cursor_stack = nav.cursor_stack;
+    *cursor = nav.cursor;
+
     app.large_files_anchor = Some(anchor);
     app.large_files = None;
+    // 跳转成功即清掉上一次失败留下的"未跳转"提示：否则用户对陈旧项按一次 Enter（失败、
+    // 出提示）、再对有效项按 Enter（成功），屏上仍挂着那条"未跳转"，与眼前已经切层的
+    // 界面直接矛盾。与 `transition_to_sorting` 的"进入新状态即清瞬时提示"同一姿势。
+    app.status_message = None;
     true
 }
 
@@ -408,6 +437,20 @@ pub(crate) fn note_manual_nav(user_navigated: &mut bool, pinned_path: &mut Optio
     *pinned_path = None;
 }
 
+/// 把 `cursor` 同步为**有效光标**（钉住时即目标此刻所在的显示行），KTD2。
+///
+/// 与 `note_manual_nav` 成对，且必须**先于**它：任何按位置动作（键盘位移、滚轮步进、
+/// 点击命中测试）都得先把裸 cursor 拉回屏上真实高亮行，否则位移会"按一次跳两格"、
+/// 命中测试的滚动窗口会与渲染错配（点第几行 ≠ 画第几行，进而误标别的项）。
+/// 三个入口共用这一处，故"先同步再动"的约束只写一遍、也只可能忘在一处。
+pub(crate) fn sync_cursor_to_pin(
+    children: &[DirNode],
+    pinned_path: Option<&PathBuf>,
+    cursor: &mut usize,
+) {
+    *cursor = crate::ui::analyzer::effective_cursor(children, pinned_path, *cursor);
+}
+
 /// `AnalyzingLive` 状态键盘处理（增量构建中的可导航界面）
 pub(crate) fn handle_analyzer_live_key(
     app: &mut App,
@@ -440,12 +483,7 @@ pub(crate) fn handle_analyzer_live_key(
         let current_node = resolve_nav_node(tree_root, nav_path);
         let len = current_node.children.len();
         // 钉住（KTD2）：任何**位置动作**都先把 cursor 同步为有效光标，再在其上做位移/取值。
-        // 漏掉这一步会出现"按一次键跳两格"——裸 cursor 与屏上高亮行已经不是同一行了。
-        *cursor = crate::ui::analyzer::effective_cursor(
-            &current_node.children,
-            pinned_path.as_ref(),
-            *cursor,
-        );
+        sync_cursor_to_pin(&current_node.children, pinned_path.as_ref(), cursor);
         match key {
             KeyCode::Up | KeyCode::Char('k')
                 if *cursor > 0 => {
@@ -595,7 +633,7 @@ mod tests {
     #[test]
     fn resolves_deep_file_to_nav_path_and_display_cursor() {
         let tree = live_tree();
-        let got = resolve_nav_to_path(&tree, &PathBuf::from("/r/big/huge.bin"))
+        let got = resolve_nav_to_path(&tree, &PathBuf::from("/r/big/huge.bin"), true)
             .expect("目标在树中应解析成功");
         assert_eq!(
             got,
@@ -614,16 +652,30 @@ mod tests {
     fn cursor_is_display_order_not_stored_index_on_unsorted_tree() {
         let tree = live_tree();
         // tiny.bin 存储索引 0，但显示序 1（1 < 800）——必须返回显示序，否则跳转会落错行。
-        let got = resolve_nav_to_path(&tree, &PathBuf::from("/r/big/tiny.bin")).unwrap();
+        let got = resolve_nav_to_path(&tree, &PathBuf::from("/r/big/tiny.bin"), true).unwrap();
         assert_eq!(got.cursor, 1, "cursor 必须是显示序");
         assert_eq!(got.nav_path, vec![1]);
+    }
+
+    #[test]
+    fn storage_order_mode_returns_stored_index_not_display_order() {
+        // `display_order = false`（稳定态 `Analyzing`：渲染走恒等序）下必须返回**存储**索引。
+        // 与上一条互为对照：同一棵未排序的树、同一个目标，两种坐标系给出不同的 cursor。
+        // 这两条一起锁住"坐标系由调用方按态指定"，不再依赖"finalize 后恒降序"那条会被
+        // 删除打破的假设（评审 P1）。
+        let tree = live_tree();
+        let got = resolve_nav_to_path(&tree, &PathBuf::from("/r/big/tiny.bin"), false).unwrap();
+        assert_eq!(got.cursor, 0, "存储序模式下 tiny.bin 是 children[0]");
+        assert_eq!(got.nav_path, vec![1], "nav_path 恒为存储索引，不受该开关影响");
+        // 逐层下降经过的 big：存储索引 1、显示序 0 —— cursor_stack 也跟随坐标系。
+        assert_eq!(got.cursor_stack, vec![1], "存储序模式下 cursor_stack 也是存储索引");
     }
 
     #[test]
     fn root_direct_child_yields_empty_nav_path() {
         let tree = live_tree();
         // small 是根的直接子项：nav_path 为空（留在根层），cursor 是它在根层的显示序（1）。
-        let got = resolve_nav_to_path(&tree, &PathBuf::from("/r/small")).unwrap();
+        let got = resolve_nav_to_path(&tree, &PathBuf::from("/r/small"), true).unwrap();
         assert_eq!(got.nav_path, Vec::<usize>::new());
         assert!(got.cursor_stack.is_empty());
         assert_eq!(got.cursor, 1);
@@ -633,25 +685,25 @@ mod tests {
     fn missing_intermediate_level_returns_none_without_partial_chain() {
         // 父目录已被剪除：/r/gone 不在树中，故 /r/gone/x.bin 整次失败（KD7，AE4）。
         let tree = live_tree();
-        assert!(resolve_nav_to_path(&tree, &PathBuf::from("/r/gone/x.bin")).is_none());
+        assert!(resolve_nav_to_path(&tree, &PathBuf::from("/r/gone/x.bin"), true).is_none());
     }
 
     #[test]
     fn path_outside_tree_returns_none() {
         let tree = live_tree();
         // 完全不在树中（另一个根）
-        assert!(resolve_nav_to_path(&tree, &PathBuf::from("/other/x.bin")).is_none());
+        assert!(resolve_nav_to_path(&tree, &PathBuf::from("/other/x.bin"), true).is_none());
         // 同层不存在的名字
-        assert!(resolve_nav_to_path(&tree, &PathBuf::from("/r/nope")).is_none());
+        assert!(resolve_nav_to_path(&tree, &PathBuf::from("/r/nope"), true).is_none());
         // 根本身不是层内项，无落点
-        assert!(resolve_nav_to_path(&tree, &PathBuf::from("/r")).is_none());
+        assert!(resolve_nav_to_path(&tree, &PathBuf::from("/r"), true).is_none());
     }
 
     #[test]
     fn file_as_intermediate_level_returns_none() {
         // 中间段是文件（不可下钻）：树里不成立，整次失败而非落到该文件所在层。
         let tree = live_tree();
-        assert!(resolve_nav_to_path(&tree, &PathBuf::from("/r/big/huge.bin/deeper")).is_none());
+        assert!(resolve_nav_to_path(&tree, &PathBuf::from("/r/big/huge.bin/deeper"), true).is_none());
     }
 
     #[test]
@@ -671,7 +723,7 @@ mod tests {
         }
         let tree = dir("/r", 7, vec![node]);
 
-        let got = resolve_nav_to_path(&tree, &PathBuf::from(&leaf_path)).expect("深链应解析成功");
+        let got = resolve_nav_to_path(&tree, &PathBuf::from(&leaf_path), true).expect("深链应解析成功");
         assert_eq!(got.nav_path.len(), 500, "500 层目录都应入 nav_path");
         assert_eq!(got.cursor_stack.len(), 500);
         assert_eq!(got.cursor, 0, "每层单子项，显示序恒 0");
@@ -682,7 +734,7 @@ mod tests {
         // 纯函数：解析不改动树（大小/children 顺序都不动）。
         let tree = live_tree();
         let before = format!("{tree:?}");
-        let _ = resolve_nav_to_path(&tree, &PathBuf::from("/r/big/huge.bin"));
+        let _ = resolve_nav_to_path(&tree, &PathBuf::from("/r/big/huge.bin"), true);
         assert_eq!(format!("{tree:?}"), before, "解析必须无副作用");
     }
 }

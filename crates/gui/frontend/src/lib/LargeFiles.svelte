@@ -140,11 +140,7 @@
              （与归因失败的 fail-soft 同一取向）。 -->
         <p class="note error" role="alert">大文件查询失败：{error}</p>
       {/if}
-      {#if report && visibleFiles.length === 0}
-        {#if !error}
-          <p class="note">未发现超过 {formatBytes(report.threshold)} 的文件。</p>
-        {/if}
-      {:else if report}
+      {#if report && visibleFiles.length > 0}
         <p class="note">
           单个文件超过 {formatBytes(report.threshold)} 的项，按体积降序。此处只读——跳转只定位，删除请在树中标记。
         </p>
@@ -176,6 +172,10 @@
             {/if}
           {/each}
         </ul>
+      {:else if report && !error}
+        <!-- 空态是中性事实（"确实没有大文件"），故仅在**没有**错误时才说：拉取失败时
+             visibleFiles 同样为空，此时宣称"未发现"会把一次失败谎报成一个结论。 -->
+        <p class="note">未发现超过 {formatBytes(report.threshold)} 的文件。</p>
       {/if}
     {/if}
   {/if}

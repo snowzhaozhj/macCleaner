@@ -138,10 +138,10 @@
 
   async function startAnalyze() {
     tree = null;
-    navPaths = [];
     marked = new Map();
-    expanded = new Set();
-    initializedReviews = new Set();
+    // 换层三件套（含清落点高亮）走唯一入口：重新分析等于回到根层，若在这里手写重置就会
+    // 漏掉 jumpedPath——上一轮的落点高亮会跨轮次残留，指向一个属于旧树的路径。
+    goToLevel([]);
     fileCount = 0;
     totalSize = 0;
     error = null;
@@ -174,19 +174,28 @@
     void cancelScan();
   }
 
-  function enter(node: DirNode) {
-    if (node.is_file || node.children.length === 0) return;
+  /**
+   * 换层这一动作本身：清掉属于旧层的展开态与审查挂载，落下新的 `navPaths`，并按本次
+   * 是否为跳转设置落点高亮。
+   *
+   * 三个入口（`enter` 下钻 / `gotoTrail` 面包屑 / `jumpToPath` 清单跳转）共用它。收敛的
+   * 要点在 `jumpedPath`：KTD5 要求"下一次导航即清除高亮"，而这条约束只有落在**所有**换层
+   * 入口上才成立——各写一遍就迟早漏掉一个，留下指向已离开层的幽灵高亮。
+   */
+  function goToLevel(paths: string[], jumped: string | null = null) {
     expanded = new Set();
     initializedReviews = new Set();
-    jumpedPath = null;
-    navPaths = [...navPaths, node.path];
+    navPaths = paths;
+    jumpedPath = jumped;
+  }
+
+  function enter(node: DirNode) {
+    if (node.is_file || node.children.length === 0) return;
+    goToLevel([...navPaths, node.path]);
   }
 
   function gotoTrail(paths: string[]) {
-    expanded = new Set();
-    initializedReviews = new Set();
-    jumpedPath = null;
-    navPaths = paths;
+    goToLevel(paths);
   }
 
   /**
@@ -201,11 +210,7 @@
   function jumpToPath(path: string): boolean {
     const ancestors = ancestorPathsTo(tree, path);
     if (ancestors === null) return false;
-    // 与 enter/gotoTrail 同一动作语义：换层就清掉属于旧层的展开态与审查挂载。
-    expanded = new Set();
-    initializedReviews = new Set();
-    navPaths = ancestors;
-    jumpedPath = path;
+    goToLevel(ancestors, path);
     // 滚入视野：等 Svelte 把新层渲染出来后再找目标行（此刻它还不在 DOM 里）。
     void scrollJumpTargetIntoView(path);
     return true;

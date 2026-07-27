@@ -121,6 +121,30 @@ describe("ancestorPathsTo", () => {
     expect(ancestorPathsTo(compressed, "/home/Library/Caches")).toEqual([]);
   });
 
+  it("根为 / 或带尾斜杠时，目标等于根仍返回 null、直接子项仍返回空数组", () => {
+    // 「严格在根之下」这道守卫落在 isUnder 的长度判断上（前缀相等不算在其下）。
+    // 根为 `/` 是最容易漏的形状：拼前缀时若不先去掉尾斜杠会得到 `//`，一切都匹配不上；
+    // 若只做 startsWith 又会让 target === root 通过，把根本身当成层内项。
+    const slashRoot = dir("/", [file("/big.bin", 900)]);
+    expect(ancestorPathsTo(slashRoot, "/")).toBeNull();
+    expect(ancestorPathsTo(slashRoot, "/big.bin")).toEqual([]);
+
+    const trailing = dir("/home/", [file("/home/big.bin", 900)]);
+    expect(ancestorPathsTo(trailing, "/home/")).toBeNull();
+    expect(ancestorPathsTo(trailing, "/home/big.bin")).toEqual([]);
+  });
+
+  it("目录边界匹配：/a/bc 不被当成 /a/b 的子项", () => {
+    // 前缀匹配必须补 `/` 到目录边界，否则同名前缀的兄弟目录会被误认作祖先，
+    // 跳转会落进一个错误的层。
+    const t = dir("/home", [
+      dir("/home/b", [file("/home/b/x.bin", 10)]),
+      file("/home/bc.bin", 900),
+    ]);
+    expect(ancestorPathsTo(t, "/home/bc.bin")).toEqual([]);
+    expect(ancestorPathsTo(t, "/home/b/x.bin")).toEqual(["/home/b"]);
+  });
+
   it("不改动传入的树（纯函数）", () => {
     const t = tree();
     const before = JSON.stringify(t);

@@ -341,6 +341,30 @@ test("清单跳转：再次导航后高亮消失", async ({ page }) => {
   await expect(page.getByTestId("jump-current")).toHaveCount(0);
 });
 
+test("清单跳转：重新分析后落点高亮与「当前」标记都不残留", async ({ page }) => {
+  // 评审发现：startAnalyze 的重置块曾漏清 jumpedPath，上一轮的落点高亮会跨轮次残留，
+  // 指向一棵已经不存在的树里的路径。修法是让它走唯一的换层入口（goToLevel）。
+  await gotoAnalyzeReady(page, {
+    ...defaultHandlers(),
+    analyze: {
+      sequence: [
+        { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+        { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+      ],
+    },
+    large_files: { result: largeFileReport(LARGE_FILES) },
+  });
+
+  await openLargeFiles(page);
+  await page.getByTestId(`jump-${DEEP_BIG}`).click();
+  await expect(page.locator("li.node.jumped")).toHaveCount(1);
+
+  await page.getByRole("button", { name: "重新分析" }).click();
+  await expect(page.getByRole("checkbox", { name: "/Users/tester/Movies" })).toBeVisible();
+  await expect(page.locator("li.node.jumped")).toHaveCount(0);
+  await expect(page.getByTestId("jump-current")).toHaveCount(0);
+});
+
 test("清单跳转只读：跳转不写标记、不触发分级回查", async ({ page }) => {
   // 跳转是本轮唯一新增的清单控件，只读边界不得因它松动（R5/R15）。
   await gotoAnalyzeReady(page, {

@@ -10,6 +10,19 @@
 import type { DirNode } from "./ipc";
 
 /**
+ * `target` 是否**严格**位于 `ancestor` 之下。
+ *
+ * 去掉 `ancestor` 的结尾 `/` 再补一个：补 `/` 保证是**目录边界**匹配（`/a/bc` 不会被当成
+ * `/a/b` 的子项），去掉再补则让根为 `/` 的情形也成立（否则前缀成了 `//`）。
+ * 额外要求 target 长于该前缀，故"等于祖先自身"一律为假——`/` 之下没有空名子项，
+ * 根自身也就不会被误判成层内项（`ancestorPathsTo` 的第一道守卫依赖这一点）。
+ */
+function isUnder(target: string, ancestor: string): boolean {
+  const prefix = `${ancestor.replace(/\/$/, "")}/`;
+  return target.startsWith(prefix) && target.length > prefix.length;
+}
+
+/**
  * 求目标路径在树中的祖先链。
  *
  * 任一层匹配不到即返回 `null`，**绝不返回"最深能到的那一层"**（KD7/KTD8）：落在一个不是
@@ -23,23 +36,18 @@ export function ancestorPathsTo(
   root: DirNode | null,
   target: string,
 ): string[] | null {
-  if (!root) return null;
   // 目标须严格在根之下：根自身不是层内项，无落点。
-  if (target === root.path) return null;
-  if (!target.startsWith(`${root.path.replace(/\/$/, "")}/`)) return null;
+  if (!root || !isUnder(target, root.path)) return null;
 
   const ancestors: string[] = [];
   let node = root;
 
   // 每轮在当前层找"就是目标"或"是目标祖先"的 child；找不到即整次失败。
   for (;;) {
-    const hit = node.children.find((c) => c.path === target);
     // 命中目标：它是所在层的一行，不入祖先链。
-    if (hit) return ancestors;
+    if (node.children.some((c) => c.path === target)) return ancestors;
 
-    const ancestor = node.children.find((c) =>
-      target.startsWith(`${c.path.replace(/\/$/, "")}/`),
-    );
+    const ancestor = node.children.find((c) => isUnder(target, c.path));
     // 中间层缺失，或"祖先"是个文件（不可下钻）→ 这条链在树里不成立。
     if (!ancestor || ancestor.is_file) return null;
     ancestors.push(ancestor.path);
