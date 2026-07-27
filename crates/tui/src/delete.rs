@@ -111,7 +111,8 @@ pub(crate) fn confirm_accept(
         // 分析器发起的删除：删后原地留在树内（暂存树剪枝恢复）；其余（Results）：删后走 Done → 菜单。
         if matches!(app.state, AppState::Analyzing { .. }) {
             app.clean_request = Vec::new();
-            start_cleaning_from_analyzer(app, items, &confirmed_risky_paths, events);
+            // 稳定 Analyzing 态删除：删后原地恢复导航，故 from_live = false（不追加回根层说明）。
+            start_cleaning_from_analyzer(app, items, &confirmed_risky_paths, events, false);
         } else if matches!(app.state, AppState::AnalyzingLive { .. }) {
             // live 态删除（KTD1）：先收尾——停遍历 + finalize 部分树 → Sorting → Analyzing；
             // 暂存待删清单，待 SortDone 在稳定树上执行（见 run_app 的 SortDone 分支）。
@@ -196,6 +197,7 @@ pub(crate) fn start_cleaning_from_analyzer(
     items: Vec<(PathBuf, u64)>,
     confirmed_risky_paths: &HashSet<PathBuf>,
     events: &EventHandler,
+    from_live: bool,
 ) {
     if items.is_empty() {
         return;
@@ -220,6 +222,7 @@ pub(crate) fn start_cleaning_from_analyzer(
             cursor,
             cursor_stack,
             deleted: items.iter().map(|(p, _)| p.clone()).collect(),
+            from_live,
         });
     }
     app.marked.clear();

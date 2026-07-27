@@ -192,6 +192,7 @@ mod tests {
             file_count: 0,
             total_size: 0,
             user_navigated: false,
+            pinned_path: None,
         }
     }
 

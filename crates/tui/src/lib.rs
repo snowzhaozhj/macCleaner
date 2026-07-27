@@ -110,11 +110,14 @@ fn finish_sorting(app: &mut App, sorted_tree: DirNode, events: &EventHandler) {
             cursor_stack: Vec::new(),
         };
         if let Some(pending) = app.pending_analyzer_delete.take() {
+            // from_live = true：能走到这里的 pending 必来自 `AnalyzingLive`（Sorting 只由 live
+            // 进入），而上面刚把导航重置为根——完成文案要据此披露已回到根层（R17/U4）。
             delete::start_cleaning_from_analyzer(
                 app,
                 pending.items,
                 &pending.confirmed_risky_paths,
                 events,
+                true,
             );
         }
     }
@@ -499,11 +502,17 @@ pub(crate) fn toggle_marked(marked: &mut HashSet<PathBuf>, path: PathBuf) {
 
 // ===== 各状态键盘处理 =====
 
-/// 大文件清单面板键盘处理：只滚动与关闭，**没有任何写操作**。
+/// 大文件清单面板键盘处理：滚动、关闭，与**只读**的跳转（Enter）。
 ///
 /// 面板是只读认知层，故这里刻意不提供标记/删除/全选任何入口；未列出的键被上游吞掉，
 /// 不会透传到下层 analyzer（否则 `x` 会在面板之上弹出删除确认，把只读面板变成删除入口）。
+/// `Enter` 跳转只改导航坐标（U3），不写 `marked`、不碰删除授权——只读边界不因它松动。
 fn handle_large_files_key(app: &mut App, key: KeyCode, modifiers: KeyModifiers) {
+    // 跳转要整树解析 + 改 AppState，不能借在 panel 上，故先于下面的可变借用处理。
+    if key == KeyCode::Enter {
+        analyzer_ops::jump_from_large_files(app);
+        return;
+    }
     let Some(panel) = &mut app.large_files else {
         return;
     };
@@ -622,7 +631,7 @@ pub(crate) fn resolve_nav_node<'a>(root: &'a DirNode, nav_path: &[usize]) -> &'a
 mod tests {
     use super::{finish_sorting, handle_key, CONFIRM_TOKEN};
     use crate::analyzer_ops::collect_marked;
-    use crate::app::{App, ConfirmItem};
+    use crate::app::{App, AppState, ConfirmItem};
     use crate::event::EventHandler;
     use crossterm::event::{KeyCode, KeyModifiers};
     use mc_core::models::{DirNode, SafetyLevel};
@@ -791,6 +800,7 @@ mod tests {
             cursor_stack: vec![],
             // 两项都被请求删除
             deleted: vec![PathBuf::from("/root/keep"), PathBuf::from("/root/fail")],
+            from_live: false,
         };
 
         let mut app = App::new();
@@ -807,6 +817,74 @@ mod tests {
             app.status_message.as_ref().unwrap().contains("1 项失败"),
             "应提示失败数量"
         );
+    }
+
+    // ===== U4：live 删除后回到根层的显式提示（R17 / AE6）=====
+
+    /// 构造一个删除返回上下文：单文件树，`from_live` 决定本轮是否来自扫描期。
+    fn analyzer_return_for(from_live: bool) -> crate::app::AnalyzerReturn {
+        use std::sync::Arc;
+        let mut root = DirNode::new_dir(PathBuf::from("/root"), "root".into());
+        root.size = 100;
+        root.children
+            .push(DirNode::new_file(PathBuf::from("/root/gone"), "gone".into(), 100));
+        crate::app::AnalyzerReturn {
+            tree: Arc::new(root),
+            nav_path: vec![],
+            cursor: 0,
+            cursor_stack: vec![],
+            deleted: vec![PathBuf::from("/root/gone")],
+            from_live,
+        }
+    }
+
+    #[test]
+    fn live_delete_completion_discloses_return_to_root() {
+        // AE6/R17：live 路径删除完成后导航被 finalize 归零，文案必须明说已回到根层，
+        // 并告知 F 可取回清单继续下一项——而不是静默跳走。
+        use crate::analyzer_ops::restore_analyzer_after_delete;
+        let mut app = App::new();
+        restore_analyzer_after_delete(
+            &mut app,
+            analyzer_return_for(true),
+            100,
+            1,
+            &[PathBuf::from("/root/gone")],
+        );
+        let msg = app.status_message.as_deref().unwrap_or_default();
+        assert!(msg.contains("已回到根层"), "live 删除完成应说明已回到根层：{msg}");
+        assert!(msg.contains('F'), "应告知 F 可取回清单：{msg}");
+    }
+
+    #[test]
+    fn settled_delete_completion_omits_return_to_root() {
+        // 稳定态删除原地恢复导航，不该出现"已回到根层"这句（否则是假信息）。
+        use crate::analyzer_ops::restore_analyzer_after_delete;
+        let mut app = App::new();
+        restore_analyzer_after_delete(
+            &mut app,
+            analyzer_return_for(false),
+            100,
+            1,
+            &[PathBuf::from("/root/gone")],
+        );
+        let msg = app.status_message.as_deref().unwrap_or_default();
+        assert!(msg.contains("已删除 1 项"), "仍应有基础完成文案：{msg}");
+        assert!(!msg.contains("已回到根层"), "稳定态不得追加回根层说明：{msg}");
+    }
+
+    #[test]
+    fn live_delete_with_failures_keeps_failure_wording_and_adds_root_notice() {
+        // 有失败项时既有的「N 项失败，仍保留」文案形状不被破坏，回根层说明追加其后。
+        use crate::analyzer_ops::restore_analyzer_after_delete;
+        let mut app = App::new();
+        let mut ret = analyzer_return_for(true);
+        ret.deleted.push(PathBuf::from("/root/fail"));
+        // 仅一项成功 → 另一项计为失败
+        restore_analyzer_after_delete(&mut app, ret, 100, 1, &[PathBuf::from("/root/gone")]);
+        let msg = app.status_message.as_deref().unwrap_or_default();
+        assert!(msg.contains("1 项失败，仍保留"), "失败文案形状应保持：{msg}");
+        assert!(msg.contains("已回到根层"), "live 路径仍应披露回根层：{msg}");
     }
 
     #[test]
@@ -923,6 +1001,7 @@ mod tests {
             file_count: 0,
             total_size: 0,
             user_navigated: false,
+            pinned_path: None,
         };
         app
     }
@@ -1429,6 +1508,342 @@ mod tests {
         // 稳定态打开面板不标注快照时点（树已 finalize，内容就是全部）。
         press(&mut settled, KeyCode::Char('F'));
         assert_eq!(settled.large_files.as_ref().unwrap().at_file_count, None);
+    }
+
+    // ===== 从大文件清单跳转到树中所在层（U2/U3）=====
+
+    use mc_core::large_files::DEFAULT_LARGE_FILE_THRESHOLD as BIG;
+
+    /// 构造一棵含深层大文件的 live 树：根下 `small_dir`(10) 与 `deep`(BIG*2)，
+    /// `deep` 下 `tiny.bin`(1) 与 `huge.bin`(BIG*2)。存储序 ≠ 显示序，覆盖置换翻译。
+    fn live_app_with_deep_big_file() -> App {
+        let mut deep = DirNode::new_dir(PathBuf::from("/r/deep"), "deep".into());
+        deep.children = vec![
+            DirNode::new_file(PathBuf::from("/r/deep/tiny.bin"), "tiny.bin".into(), 1),
+            DirNode::new_file(PathBuf::from("/r/deep/huge.bin"), "huge.bin".into(), BIG * 2),
+        ];
+        deep.size = BIG * 2 + 1;
+
+        let mut small_dir = DirNode::new_dir(PathBuf::from("/r/small_dir"), "small_dir".into());
+        small_dir.children = vec![DirNode::new_file(
+            PathBuf::from("/r/small_dir/s.bin"),
+            "s.bin".into(),
+            10,
+        )];
+        small_dir.size = 10;
+
+        live_app(vec![small_dir, deep])
+    }
+
+    fn nav_of(app: &App) -> (Vec<usize>, usize) {
+        match &app.state {
+            AppState::AnalyzingLive { nav_path, cursor, .. }
+            | AppState::Analyzing { nav_path, cursor, .. } => (nav_path.clone(), *cursor),
+            other => panic!("应处于分析态，实际 {other:?}"),
+        }
+    }
+
+    fn pinned_of(app: &App) -> Option<PathBuf> {
+        match &app.state {
+            AppState::AnalyzingLive { pinned_path, .. } => pinned_path.clone(),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn live_enter_jumps_to_target_level_and_pins_it() {
+        // R1/R2/R10/R11：live 态从清单 Enter 跳转 → 导航切到 deep 层、光标落在 huge.bin、
+        // 面板关闭、目标被钉住。
+        let mut app = live_app_with_deep_big_file();
+        press(&mut app, KeyCode::Char('F'));
+        assert_eq!(
+            app.large_files.as_ref().unwrap().report.files[0].path,
+            PathBuf::from("/r/deep/huge.bin"),
+            "清单首项应是最大的 huge.bin"
+        );
+
+        press(&mut app, KeyCode::Enter);
+        assert!(app.large_files.is_none(), "跳转后应关闭面板");
+        let (nav, cursor) = nav_of(&app);
+        // deep 的存储索引是 1（small_dir 先入），显示序是 0（体积更大）
+        assert_eq!(nav, vec![1], "nav_path 应指向目标所在层 deep");
+        assert_eq!(cursor, 0, "huge.bin 在 deep 层显示序为 0");
+        assert_eq!(
+            pinned_of(&app),
+            Some(PathBuf::from("/r/deep/huge.bin")),
+            "扫描期跳转必须钉住目标"
+        );
+        assert!(app.marked.is_empty(), "跳转是只读动作，不得写 marked");
+    }
+
+    #[test]
+    fn settled_enter_jumps_without_pinning() {
+        // 稳定态（Analyzing）：同样跳转到位，但无钉住概念（树已不再重排）。
+        use std::sync::Arc;
+        let mut deep = DirNode::new_dir(PathBuf::from("/r/deep"), "deep".into());
+        deep.children = vec![DirNode::new_file(
+            PathBuf::from("/r/deep/huge.bin"),
+            "huge.bin".into(),
+            BIG * 2,
+        )];
+        deep.size = BIG * 2;
+        let mut root = DirNode::new_dir(PathBuf::from("/r"), "r".into());
+        root.children = vec![deep];
+        root.size = BIG * 2;
+
+        let mut app = App::new();
+        app.state = AppState::Analyzing {
+            tree_root: Arc::new(root),
+            nav_path: Vec::new(),
+            cursor: 0,
+            cursor_stack: Vec::new(),
+        };
+        press(&mut app, KeyCode::Char('F'));
+        press(&mut app, KeyCode::Enter);
+        let (nav, cursor) = nav_of(&app);
+        assert_eq!(nav, vec![0]);
+        assert_eq!(cursor, 0);
+        assert!(app.large_files.is_none());
+    }
+
+    #[test]
+    fn enter_on_target_in_current_level_only_moves_cursor() {
+        // AE5/R3：目标已在当前层 → 只移光标，nav_path 与层级不变。
+        let mut app = live_app(vec![
+            DirNode::new_file(PathBuf::from("/r/a.bin"), "a.bin".into(), BIG * 3),
+            DirNode::new_file(PathBuf::from("/r/b.bin"), "b.bin".into(), BIG * 2),
+        ]);
+        press(&mut app, KeyCode::Char('F'));
+        // 清单里选第二项 b.bin（显示序 1）
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Enter);
+        let (nav, cursor) = nav_of(&app);
+        assert!(nav.is_empty(), "同层跳转不得改变层级");
+        assert_eq!(cursor, 1, "只把光标移到 b.bin 所在显示行");
+        assert_eq!(pinned_of(&app), Some(PathBuf::from("/r/b.bin")));
+    }
+
+    #[test]
+    fn enter_on_stale_path_keeps_panel_and_navigation_intact() {
+        // AE4/R13/R14：清单项的路径已不在树中 → 不跳转、面板保留、导航一字不改、有提示。
+        let mut app = live_app_with_deep_big_file();
+        press(&mut app, KeyCode::Char('F'));
+        let before = nav_of(&app);
+        // 把树里的目标剪掉，模拟"清单持有的路径已消失"（面板持值快照，仍列着它）。
+        if let AppState::AnalyzingLive { tree_root, .. } = &mut app.state {
+            tree_root.children.retain(|c| c.name != "deep");
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(app.large_files.is_some(), "失败必须保留面板，用户还要处理下一项");
+        assert_eq!(nav_of(&app), before, "导航状态必须一字不改");
+        assert!(pinned_of(&app).is_none(), "失败不得钉住");
+        let msg = app.status_message.as_deref().unwrap_or_default();
+        assert!(
+            msg.contains("已不在当前分析树中"),
+            "应说明路径已不在分析树中，实际：{msg}"
+        );
+    }
+
+    #[test]
+    fn f_returns_to_panel_with_cursor_on_last_jumped_item() {
+        // R6/R7/R8：跳转后按 F 取回清单 → 快照重算，光标停在上次跳转那一项。
+        let mut app = live_app(vec![
+            DirNode::new_file(PathBuf::from("/r/a.bin"), "a.bin".into(), BIG * 3),
+            DirNode::new_file(PathBuf::from("/r/b.bin"), "b.bin".into(), BIG * 2),
+            DirNode::new_file(PathBuf::from("/r/c.bin"), "c.bin".into(), BIG),
+        ]);
+        press(&mut app, KeyCode::Char('F'));
+        press(&mut app, KeyCode::Char('j')); // 选 b.bin（索引 1）
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.large_files_anchor,
+            Some((PathBuf::from("/r/b.bin"), 1)),
+            "跳转应写下回程锚点（路径 + 当时索引）"
+        );
+
+        press(&mut app, KeyCode::Char('F')); // 取回清单
+        let panel = app.large_files.as_ref().expect("F 应重开面板");
+        assert_eq!(panel.report.files.len(), 3, "快照重算");
+        assert_eq!(
+            panel.report.files[panel.cursor].path,
+            PathBuf::from("/r/b.bin"),
+            "光标应停回上次跳转的那一项"
+        );
+    }
+
+    #[test]
+    fn f_clamps_anchor_to_neighbour_when_item_gone_from_snapshot() {
+        // AE1/R8：跳转后原项已从新快照消失（被删）→ 光标 clamp 到锚点索引对应的相邻项。
+        let mut app = live_app(vec![
+            DirNode::new_file(PathBuf::from("/r/a.bin"), "a.bin".into(), BIG * 3),
+            DirNode::new_file(PathBuf::from("/r/b.bin"), "b.bin".into(), BIG * 2),
+            DirNode::new_file(PathBuf::from("/r/c.bin"), "c.bin".into(), BIG),
+        ]);
+        press(&mut app, KeyCode::Char('F'));
+        press(&mut app, KeyCode::Char('j')); // b.bin，索引 1
+        press(&mut app, KeyCode::Enter);
+
+        // 模拟 b.bin 已被删除并从树中剪除
+        if let AppState::AnalyzingLive { tree_root, .. } = &mut app.state {
+            tree_root.children.retain(|c| c.name != "b.bin");
+        }
+        press(&mut app, KeyCode::Char('F'));
+        let panel = app.large_files.as_ref().unwrap();
+        assert_eq!(panel.report.files.len(), 2, "新快照不含已删项");
+        assert_eq!(panel.cursor, 1, "clamp 到锚点索引 → 原位置的相邻项 c.bin");
+        assert_eq!(panel.report.files[panel.cursor].path, PathBuf::from("/r/c.bin"));
+    }
+
+    #[test]
+    fn anchor_clamp_does_not_exceed_shrunken_snapshot() {
+        // 锚点索引大于新快照长度（末尾多项被删）时不得越界。
+        let mut app = live_app(vec![
+            DirNode::new_file(PathBuf::from("/r/a.bin"), "a.bin".into(), BIG * 3),
+            DirNode::new_file(PathBuf::from("/r/b.bin"), "b.bin".into(), BIG * 2),
+        ]);
+        press(&mut app, KeyCode::Char('F'));
+        press(&mut app, KeyCode::Char('j'));
+        press(&mut app, KeyCode::Enter);
+        if let AppState::AnalyzingLive { tree_root, .. } = &mut app.state {
+            tree_root.children.retain(|c| c.name == "a.bin");
+        }
+        press(&mut app, KeyCode::Char('F'));
+        let panel = app.large_files.as_ref().unwrap();
+        assert_eq!(panel.report.files.len(), 1);
+        assert_eq!(panel.cursor, 0, "只剩一项时光标应夹到 0");
+    }
+
+    #[test]
+    fn manual_move_after_jump_releases_pin() {
+        // AE3/R11：跳转后按 j 手动移光标 → 钉住解除，后续重排不再把光标拉回目标。
+        let mut app = live_app_with_deep_big_file();
+        press(&mut app, KeyCode::Char('F'));
+        press(&mut app, KeyCode::Enter);
+        assert!(pinned_of(&app).is_some());
+        press(&mut app, KeyCode::Char('j'));
+        assert!(pinned_of(&app).is_none(), "手动移动光标必须解除钉住");
+    }
+
+    #[test]
+    fn scroll_wheel_after_jump_releases_pin() {
+        // R11 的鼠标入口：滚轮同样是手动移动光标，必须解除钉住（漏掉就会出现按键跳两格）。
+        use crossterm::event::{MouseEvent, MouseEventKind};
+        use ratatui::layout::Rect;
+
+        let mut app = live_app_with_deep_big_file();
+        press(&mut app, KeyCode::Char('F'));
+        press(&mut app, KeyCode::Enter);
+        assert!(pinned_of(&app).is_some());
+        crate::mouse::handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 5,
+                row: 5,
+                modifiers: KeyModifiers::empty(),
+            },
+            Rect::new(0, 0, 80, 24),
+        );
+        assert!(pinned_of(&app).is_none(), "滚轮滚动必须解除钉住");
+    }
+
+    #[test]
+    fn entering_level_releases_pin() {
+        // 进出层解除钉住：钉住路径属于离开的那一层，带进新层语义已错。
+        let mut app = live_app_with_deep_big_file();
+        press(&mut app, KeyCode::Char('F'));
+        press(&mut app, KeyCode::Enter); // 跳到 deep 层，钉住 huge.bin
+        assert!(pinned_of(&app).is_some());
+        press(&mut app, KeyCode::Backspace); // 回退一层
+        assert!(pinned_of(&app).is_none(), "回退层应解除钉住");
+    }
+
+    #[test]
+    fn follow_largest_does_not_steal_cursor_from_pinned_target() {
+        // KTD3 + R11：跳转置 user_navigated 故 follow-largest 不再把光标钉回 0；
+        // 且即便同层灌入更大的兄弟项，有效光标仍指向钉住的目标。
+        use crate::progress::handle_analyze_entry;
+        use mc_core::progress::AnalyzeEvent;
+        use mc_core::IncrementalTreeBuilder;
+
+        let mut app = live_app_with_deep_big_file();
+        press(&mut app, KeyCode::Char('F'));
+        press(&mut app, KeyCode::Enter); // 光标在 deep 层的 huge.bin（显示序 0）
+
+        // 往 deep 层灌入一个更大的兄弟，把 huge.bin 挤到第 1 行
+        let mut builder = IncrementalTreeBuilder::new();
+        handle_analyze_entry(
+            &mut app,
+            AnalyzeEvent::Entry {
+                name: "giant.bin".into(),
+                path: PathBuf::from("/r/deep/giant.bin"),
+                size: BIG * 9,
+                is_file: true,
+            },
+            &mut builder,
+        );
+
+        // 有效光标随目标下移；裸 cursor 未被 follow-largest 抢回 0 之外的语义由钉住兜住。
+        let (children, cursor, pinned) = match &app.state {
+            AppState::AnalyzingLive { tree_root, nav_path, cursor, pinned_path, .. } => {
+                let node = crate::resolve_nav_node(tree_root, nav_path);
+                (node.children.clone(), *cursor, pinned_path.clone())
+            }
+            other => panic!("应仍在 live 态，实际 {other:?}"),
+        };
+        assert_eq!(pinned, Some(PathBuf::from("/r/deep/huge.bin")), "钉住不应被流式事件清掉");
+        let effective = crate::ui::analyzer::effective_cursor(&children, pinned.as_ref(), cursor);
+        assert_eq!(
+            crate::ui::analyzer::path_at_display_index(&children, effective),
+            Some(PathBuf::from("/r/deep/huge.bin")),
+            "有效光标必须仍指向钉住的目标，而非当下最大的 giant.bin"
+        );
+    }
+
+    #[test]
+    fn space_under_pin_marks_the_pinned_target_not_the_row_position() {
+        // R11 的收益点：钉住状态下按 Space 标记的是目标本身，而非"当下显示序同位置"的别的项。
+        // 这正是当年"按位置标记误标最大项"的缺陷形态，钉住必须挡住它。
+        use crate::progress::handle_analyze_entry;
+        use mc_core::progress::AnalyzeEvent;
+        use mc_core::IncrementalTreeBuilder;
+
+        let mut app = live_app_with_deep_big_file();
+        press(&mut app, KeyCode::Char('F'));
+        press(&mut app, KeyCode::Enter);
+
+        let mut builder = IncrementalTreeBuilder::new();
+        handle_analyze_entry(
+            &mut app,
+            AnalyzeEvent::Entry {
+                name: "giant.bin".into(),
+                path: PathBuf::from("/r/deep/giant.bin"),
+                size: BIG * 9,
+                is_file: true,
+            },
+            &mut builder,
+        );
+
+        press(&mut app, KeyCode::Char(' '));
+        assert!(
+            app.marked.contains(&PathBuf::from("/r/deep/huge.bin")),
+            "应标记钉住的目标 huge.bin"
+        );
+        assert!(
+            !app.marked.contains(&PathBuf::from("/r/deep/giant.bin")),
+            "不得误标挤到该行位置的 giant.bin"
+        );
+    }
+
+    #[test]
+    fn panel_enter_does_not_write_marked_or_confirm() {
+        // 只读边界回归（R5）：Enter 是本轮唯一新增的面板按键，它只改导航坐标——
+        // 不写 marked、不弹删除确认。评审可据此逐条核对"零新增删除授权面"。
+        let mut app = live_app_with_deep_big_file();
+        press(&mut app, KeyCode::Char('F'));
+        press(&mut app, KeyCode::Enter);
+        assert!(app.marked.is_empty(), "跳转不得写 marked");
+        assert!(app.confirm_delete.is_none(), "跳转不得进入任何删除确认路径");
     }
 
     // ===== 鼠标：命中测试 / 滚动 / 视口起始行 =====

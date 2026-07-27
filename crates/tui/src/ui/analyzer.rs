@@ -36,6 +36,38 @@ pub(crate) fn path_at_display_index(children: &[DirNode], display_idx: usize) ->
         .map(|c| c.path.clone())
 }
 
+/// 底层存储索引 → 显示序索引（`size_desc_order` 的**逆**置换）。
+///
+/// 与 `path_at_display_index` 成对：那条是"屏上第几行是谁"，这条是"这一项画在第几行"。
+/// 从清单跳转（U1）持有的是路径/存储索引，而 cursor 一律是显示坐标，故需要这条反向翻译。
+/// 存储索引越界返回 `None`（沿用跨系翻译一律兜底的姿势）。
+pub(crate) fn display_index_of(children: &[DirNode], stored_idx: usize) -> Option<usize> {
+    size_desc_order(children)
+        .iter()
+        .position(|&stored| stored == stored_idx)
+}
+
+/// **有效光标**：钉住路径命中当前层则返回它此刻的显示序，否则返回原 `cursor`（KTD2）。
+///
+/// 这是钉住的全部实现——渲染与按键各调用一次，故流式重排后目标"自己"移到新行，
+/// 不需要在 `handle_analyze_entry` 里逐事件改写 cursor（那条路径每个目录项都跑一次）。
+/// 钉住路径已切层或已被剪除时自然退化为 no-op（延续跨系取值一律兜底、把 TOCTOU 降为
+/// no-op 的既有教训）。
+pub(crate) fn effective_cursor(
+    children: &[DirNode],
+    pinned: Option<&PathBuf>,
+    cursor: usize,
+) -> usize {
+    let Some(pinned) = pinned else {
+        return cursor;
+    };
+    children
+        .iter()
+        .position(|c| &c.path == pinned)
+        .and_then(|stored| display_index_of(children, stored))
+        .unwrap_or(cursor)
+}
+
 pub(crate) fn resolve_node<'a>(root: &'a DirNode, nav_path: &[usize]) -> &'a DirNode {
     let mut node = root;
     for &idx in nav_path {
@@ -279,21 +311,25 @@ pub fn draw(f: &mut Frame, app: &App) {
 
 /// `AnalyzingLive` 状态渲染：增量构建中的可导航界面
 pub fn draw_live(f: &mut Frame, app: &App) {
-    let (tree_root, nav_path, cursor, file_count, total_size) = match &app.state {
+    let (tree_root, nav_path, cursor, file_count, total_size, pinned_path) = match &app.state {
         AppState::AnalyzingLive {
             tree_root,
             nav_path,
             cursor,
             file_count,
             total_size,
+            pinned_path,
             ..
-        } => (tree_root, nav_path, *cursor, *file_count, *total_size),
+        } => (tree_root, nav_path, *cursor, *file_count, *total_size, pinned_path.as_ref()),
         _ => return,
     };
     let marked = &app.marked;
 
     let node = resolve_node(tree_root, nav_path);
     let breadcrumb_names = build_breadcrumb_names(tree_root, nav_path);
+    // 钉住：高亮行与滚动窗口都用**有效光标**，故流式重排时目标行自己移到新位置（KTD2/R11）。
+    // 窗口起点必须同源——否则目标行会滑出视野，用户仍然看不到它。
+    let cursor = effective_cursor(&node.children, pinned_path, cursor);
 
     // 3 段布局：header(3) / 列表(Min) / footer(1)
     let [header_area, list_area, footer_area] = chrome::three_row_layout(f.area());
@@ -469,6 +505,56 @@ mod tests {
     #[test]
     fn size_desc_order_empty() {
         assert!(size_desc_order(&[]).is_empty());
+    }
+
+    // --- U2 钉住：按路径求有效光标 ---
+
+    use super::{display_index_of, effective_cursor};
+
+    #[test]
+    fn display_index_of_is_inverse_of_size_desc_order() {
+        // 存储序 [10, 30, 20] → 显示序 [b(1), c(2), a(0)]。
+        let children = vec![file("a", 10), file("b", 30), file("c", 20)];
+        assert_eq!(display_index_of(&children, 1), Some(0), "最大项画在第 0 行");
+        assert_eq!(display_index_of(&children, 2), Some(1));
+        assert_eq!(display_index_of(&children, 0), Some(2));
+        assert_eq!(display_index_of(&children, 9), None, "越界存储索引应兜底 None");
+    }
+
+    #[test]
+    fn effective_cursor_without_pin_returns_raw_cursor() {
+        let children = vec![file("a", 10), file("b", 30)];
+        assert_eq!(effective_cursor(&children, None, 1), 1, "未钉住时原样返回");
+    }
+
+    #[test]
+    fn effective_cursor_follows_pinned_path_across_rearrange() {
+        // AE2：跳转后目标在第 0 行；同层另一项体积增长排到它之前，有效光标随目标下移。
+        let target = PathBuf::from("target");
+        let mut children = vec![file("target", 500), file("sibling", 10)];
+        assert_eq!(
+            effective_cursor(&children, Some(&target), 0),
+            0,
+            "初始：target 最大，显示序 0"
+        );
+
+        // sibling 长大到 900：显示序变为 [sibling, target]
+        children[1] = file("sibling", 900);
+        assert_eq!(
+            effective_cursor(&children, Some(&target), 0),
+            1,
+            "重排后有效光标应随 target 下移到第 1 行，而非仍指第 0 行的 sibling"
+        );
+    }
+
+    #[test]
+    fn effective_cursor_degrades_to_noop_for_stale_pin() {
+        // 钉住路径不在当前层（已切层或已被剪除）→ 退化为原 cursor，不 panic。
+        let children = vec![file("a", 10), file("b", 30)];
+        let gone = PathBuf::from("removed");
+        assert_eq!(effective_cursor(&children, Some(&gone), 1), 1);
+        // 空层同样兜底
+        assert_eq!(effective_cursor(&[], Some(&gone), 0), 0);
     }
 
     // --- U3 归因渲染（只读认知标注）---

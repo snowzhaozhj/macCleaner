@@ -103,11 +103,16 @@ fn mouse_scroll(app: &mut App, down: bool) {
             nav_path,
             cursor,
             user_navigated,
+            pinned_path,
             ..
         } => {
-            let len = resolve_nav_node(tree_root, nav_path).children.len();
+            let node = resolve_nav_node(tree_root, nav_path);
+            let len = node.children.len();
+            // 滚轮与键盘同款（KTD2）：先同步为有效光标再步进，否则钉住时滚一格会跳两格。
+            *cursor =
+                crate::ui::analyzer::effective_cursor(&node.children, pinned_path.as_ref(), *cursor);
             if scroll_cursor(cursor, len, down) {
-                *user_navigated = true;
+                crate::analyzer_ops::note_manual_nav(user_navigated, pinned_path);
             }
         }
         _ => {}
@@ -196,16 +201,22 @@ fn mouse_click(app: &mut App, term_area: Rect, col: u16, row: u16) {
             nav_path,
             cursor,
             user_navigated,
+            pinned_path,
             ..
         } => {
             let node = resolve_nav_node(tree_root, nav_path);
             let total = node.children.len();
-            if let Some(idx) = hit_row(body, col, row, *cursor, total) {
+            // 命中测试的 window_start 与渲染同源，故须用**有效光标**复算——钉住时渲染窗口
+            // 是按有效光标算的，用裸 cursor 会让"点第几行"与"画第几行"错配（误标别的项）。
+            let effective =
+                crate::ui::analyzer::effective_cursor(&node.children, pinned_path.as_ref(), *cursor);
+            *cursor = effective;
+            if let Some(idx) = hit_row(body, col, row, effective, total) {
                 // idx 是显示序，经 size_desc_order 映回存储索引再取 path（与键盘标记同源）。
                 let path = crate::ui::analyzer::path_at_display_index(&node.children, idx);
                 if path.is_some() {
                     *cursor = idx;
-                    *user_navigated = true;
+                    crate::analyzer_ops::note_manual_nav(user_navigated, pinned_path);
                 }
                 path
             } else {

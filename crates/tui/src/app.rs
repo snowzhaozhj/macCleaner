@@ -48,6 +48,15 @@ pub enum AppState {
         file_count: u64,              // 已发现的文件总数
         total_size: u64,              // 已累计的字节总量
         user_navigated: bool,         // 用户是否已手动导航（true 后 cursor 不再自动跟随）
+        /// 从大文件清单跳转后**钉住**的目标路径（KTD2）。
+        ///
+        /// 增量建树期间列表按体积实时重排，只定位一次会让光标被后来长大的兄弟挤开，
+        /// 用户接着按 `Space` 标记的就不是目标——正是当年一刀切封锁"按位置标记"的那个缺陷形态。
+        /// 故钉住不在流式事件里改写 cursor（那条路径每个目录项都跑一次，会为高频路径加一次
+        /// 排序开销），而是渲染与按键各按路径求一次**有效光标**
+        /// （`ui::analyzer::effective_cursor`）。陈旧路径（已切层/已剪除）自然退化为 no-op。
+        /// 解除时机：手动移动光标、进出层、进入 `Sorting`（该状态整体被替换，钉住随之消失）。
+        pinned_path: Option<PathBuf>,
     },
     /// 正在排序（finalize 在后台线程执行）。
     /// 排序后进入 Analyzing 恒从根开始（`nav_path`/`cursor` 归零），无需携带任何导航状态。
@@ -118,6 +127,13 @@ pub struct App {
     pub pending_analyzer_delete: Option<PendingAnalyzerDelete>,
     /// 大文件清单面板（只读模态覆盖层）；`Some` 即面板打开。见 [`LargeFilePanel`]。
     pub large_files: Option<LargeFilePanel>,
+    /// 上次从清单跳转的**回程锚点**：(目标路径, 当时的清单光标)（KTD4）。
+    ///
+    /// 清单是可反复取用的待办队列而非一次性传送门（KD1），故 `F` 重开面板要停回上次那一项。
+    /// 重开一律重算快照（KD3：已删项消失、体积与排序更新），锚点因此先按**路径**定位；
+    /// 路径已不在新快照中（刚被删掉）时 clamp 到记录的**索引**，落在其原位置的相邻项（R8）。
+    /// 两者缺一不可：纯路径无法表达"原位置的相邻项"，纯索引在快照变化后会指向别的文件。
+    pub large_files_anchor: Option<(PathBuf, usize)>,
 }
 
 impl App {
@@ -148,6 +164,7 @@ impl App {
             pending_leave: false,
             pending_analyzer_delete: None,
             large_files: None,
+            large_files_anchor: None,
         }
     }
 
@@ -567,6 +584,8 @@ impl App {
         self.status_message = None;
         self.pending_leave = false;
         self.pending_analyzer_delete = None;
+        // 回程锚点属于上一轮分析会话，跨会话残留会让下次打开清单停在一个无关路径上。
+        self.large_files_anchor = None;
     }
 
     /// KTD2 诚实披露：勾选父目录会连带其中**未勾选**的子项一并删除（size 归属已扣除、
@@ -612,7 +631,8 @@ impl App {
 /// 旁边放一个每帧对整树 O(n) 递归会直接掉帧；按值快照同时让面板与流式重排彻底解耦。
 /// 代价是内容不实时——`AnalyzingLive` 下用 `at_file_count` 在标题标注快照时点，关闭再打开即刷新。
 ///
-/// **纯只读**：面板不写 `marked`、不参与预选、不提供删除入口。
+/// **纯只读**：面板不写 `marked`、不参与预选、不提供删除入口。`Enter` 跳到目标所在层
+/// （U3）也只改导航坐标——跳转是只读导航动作，标记与删除仍只在树里发生（KD4）。
 pub struct LargeFilePanel {
     pub report: LargeFileReport,
     /// 清单内的光标（显示序 = 存储序，报告本身已降序，无置换层）。
@@ -657,6 +677,16 @@ pub struct AnalyzerReturn {
     pub cursor: usize,
     pub cursor_stack: Vec<usize>,
     pub deleted: Vec<PathBuf>,
+    /// 本轮删除是否来自 `AnalyzingLive`（扫描期）。
+    ///
+    /// live 删除必经 finalize，而 `finish_sorting` 把导航重置为根（`children` 已重排，
+    /// discovery-order 索引失效）——用户在深层标记完提交，回来却在根层。KD8 把"按路径恢复
+    /// 层级"留作 Deferred，本字段只承担 R17 的**披露**：完成文案明说已回到根层，
+    /// 不让导航静默跳走。稳定态删除原地恢复导航，故不追加该说明。
+    ///
+    /// 在**消费** `pending_analyzer_delete` 的调用点判定（`finish_sorting` 只由 Sorting 进入，
+    /// 而 Sorting 只由 `AnalyzingLive` 进入），不在 `PendingAnalyzerDelete` 里冗余存一份。
+    pub from_live: bool,
 }
 
 /// live Analyze 跨后台 finalize 保存的原子删除请求。授权绑定到确认框中当时确为 Risky
