@@ -1810,6 +1810,108 @@ mod tests {
     }
 
     #[test]
+    fn every_paging_key_releases_pin() {
+        // 计划要求"逐入口列测试"：翻页/首末行这几个键也是位置动作，任一个漏了解除钉住，
+        // 用户就会在自以为已经移开之后，被下一次流式重排把光标拉回目标（随后 Space 标错）。
+        // 表驱动逐键覆盖，避免只测 j/k 就以为覆盖完了。
+        for key in [
+            KeyCode::PageDown,
+            KeyCode::PageUp,
+            KeyCode::Char('g'),
+            KeyCode::Char('G'),
+            KeyCode::Home,
+            KeyCode::End,
+        ] {
+            let mut app = live_app_with_deep_big_file();
+            press(&mut app, KeyCode::Char('F'));
+            press(&mut app, KeyCode::Enter);
+            assert!(pinned_of(&app).is_some(), "前置条件：跳转后应处于钉住态（{key:?}）");
+            press(&mut app, key);
+            assert!(
+                pinned_of(&app).is_none(),
+                "{key:?} 是位置动作，必须解除钉住"
+            );
+        }
+    }
+
+    #[test]
+    fn boundary_noop_move_keeps_pin() {
+        // 边界语义（刻意如此，非遗漏）：`k`/`Up` 在首行、`j`/`Down` 在末行都被守卫拦住、
+        // 光标一格未动，此时**保留**钉住——"解除"要的是用户真的移开了，而不是按了一下键。
+        // 这条与逐入口解除并不矛盾：没有位移就没有"用户已在别处"的语义。
+        // 跳转落点恰在 deep 层显示序 0（huge.bin 最大），故 `k` 正好命中首行边界。
+        let mut app = live_app_with_deep_big_file();
+        press(&mut app, KeyCode::Char('F'));
+        press(&mut app, KeyCode::Enter);
+        let pinned_before = pinned_of(&app);
+        assert!(pinned_before.is_some());
+        press(&mut app, KeyCode::Char('k')); // 首行再上移 → 守卫拦住，无位移
+        assert_eq!(
+            pinned_of(&app),
+            pinned_before,
+            "无位移的按键不改变钉住态（光标仍在用户看到的目标上）"
+        );
+    }
+
+    #[test]
+    fn ctrl_paging_keys_release_pin() {
+        // Ctrl+d / Ctrl+u 走 modifiers 分支，press() 不带修饰键故单独构造。
+        for key in [KeyCode::Char('d'), KeyCode::Char('u')] {
+            let mut app = live_app_with_deep_big_file();
+            press(&mut app, KeyCode::Char('F'));
+            press(&mut app, KeyCode::Enter);
+            assert!(pinned_of(&app).is_some());
+            let events = EventHandler::new();
+            handle_key(
+                &mut app,
+                key,
+                KeyModifiers::CONTROL,
+                &events,
+                &mut None,
+                &mut None,
+                &mut None,
+            );
+            assert!(
+                pinned_of(&app).is_none(),
+                "Ctrl+{key:?} 是翻页（位置动作），必须解除钉住"
+            );
+        }
+    }
+
+    #[test]
+    fn mouse_click_after_jump_releases_pin_and_marks_clicked_row() {
+        // R11 的第三个入口（键盘、滚轮之外）：左键点击既移光标又标记。它必须先按有效光标
+        // 复算命中窗口（否则"点第几行"与"画第几行"错位、标到别的项），并解除钉住。
+        use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+        use ratatui::layout::Rect;
+
+        let mut app = live_app_with_deep_big_file();
+        press(&mut app, KeyCode::Char('F'));
+        press(&mut app, KeyCode::Enter); // 跳到 deep 层并钉住 huge.bin
+        assert!(pinned_of(&app).is_some());
+
+        let term = Rect::new(0, 0, 80, 24);
+        // body 从 y=3 起、其上边框 1 行 → 首个内容行是 y=4（与既有鼠标测试同一坐标推导）。
+        crate::mouse::handle_mouse(
+            &mut app,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 5,
+                row: 4,
+                modifiers: KeyModifiers::empty(),
+            },
+            term,
+        );
+        assert!(pinned_of(&app).is_none(), "左键点击必须解除钉住");
+        // deep 层显示序第 0 行就是 huge.bin（BIG*2 > 1），故点它应标到 huge.bin 本身。
+        assert!(
+            app.marked.contains(&PathBuf::from("/r/deep/huge.bin")),
+            "点击应标记该行对应的路径，实际 marked={:?}",
+            app.marked
+        );
+    }
+
+    #[test]
     fn manual_move_after_jump_releases_pin() {
         // AE3/R11：跳转后按 j 手动移光标 → 钉住解除，后续重排不再把光标拉回目标。
         let mut app = live_app_with_deep_big_file();
@@ -1844,8 +1946,11 @@ mod tests {
     }
 
     #[test]
-    fn entering_level_releases_pin() {
+    fn leaving_level_releases_pin() {
         // 进出层解除钉住：钉住路径属于离开的那一层，带进新层语义已错。
+        // 名字说的是"离开"而非"进入"：清单只含**文件**，故跳转后光标必落在文件上，
+        // 下钻入口被 `!c.is_file` 守卫拦住、在钉住态不可达；那条 note_manual_nav 是
+        // 防御性的（将来若允许跳到目录才会走到）。这里覆盖真正可达的回退方向。
         let mut app = live_app_with_deep_big_file();
         press(&mut app, KeyCode::Char('F'));
         press(&mut app, KeyCode::Enter); // 跳到 deep 层，钉住 huge.bin
@@ -1880,13 +1985,19 @@ mod tests {
         );
 
         // 有效光标随目标下移；裸 cursor 未被 follow-largest 抢回 0 之外的语义由钉住兜住。
-        let (children, cursor, pinned) = match &app.state {
-            AppState::AnalyzingLive { tree_root, nav_path, cursor, pinned_path, .. } => {
+        let (children, cursor, pinned, user_navigated) = match &app.state {
+            AppState::AnalyzingLive {
+                tree_root, nav_path, cursor, pinned_path, user_navigated, ..
+            } => {
                 let node = crate::resolve_nav_node(tree_root, nav_path);
-                (node.children.clone(), *cursor, pinned_path.clone())
+                (node.children.clone(), *cursor, pinned_path.clone(), *user_navigated)
             }
             other => panic!("应仍在 live 态，实际 {other:?}"),
         };
+        // KTD3 的唯一判别断言：钉住命中时 effective_cursor 完全忽略裸 cursor，故只看
+        // 有效光标无法区分"跳转置了 user_navigated"与"没置"——必须直接断言该标志，
+        // 否则删掉 jump_from_large_files 里那行赋值，本测试照样会绿（评审发现）。
+        assert!(user_navigated, "跳转必须置 user_navigated，否则 follow-largest 会抢光标");
         assert_eq!(pinned, Some(PathBuf::from("/r/deep/huge.bin")), "钉住不应被流式事件清掉");
         let effective = crate::ui::analyzer::effective_cursor(&children, pinned.as_ref(), cursor);
         assert_eq!(

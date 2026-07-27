@@ -559,7 +559,103 @@ mod tests {
 
     // --- U3 归因渲染（只读认知标注）---
 
-    use super::{draw, ATTRIBUTION_COL_WIDTH};
+    /// 渲染 `draw_live` 一次，返回被**高亮**（光标行）的那一行所含的文本。
+    ///
+    /// 靠 `theme::cursor_highlight` 的两种表达定位：有色终端下它设背景色，`NO_COLOR` 下
+    /// 改用 `REVERSED` 修饰符——两者都认，故本测试不受环境色彩开关影响。
+    /// 比断言整屏文本更精确：它回答的正是"用户眼里高亮的是哪一项"。
+    fn highlighted_row_of_live(app: &App) -> String {
+        use ratatui::style::{Color, Modifier};
+
+        let backend = TestBackend::new(100, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw_live(f, app)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        for y in 0..buf.area.height {
+            // 判据取 `theme::cursor_highlight` 的两种表达：有色终端设 DarkGray 背景，
+            // `NO_COLOR` 下改用 REVERSED——两者都认，故不受环境色彩开关影响。
+            // 不能只判"背景非默认"：ratatui 把普通单元格写成 `bg(Color::Reset)`，
+            // 它与 `Style::default().bg`（None）并不相等，会把标题行也误判成光标行。
+            let is_cursor_row = (0..buf.area.width).any(|x| {
+                let style = buf[(x, y)].style();
+                style.bg == Some(Color::DarkGray)
+                    || style.add_modifier.contains(Modifier::REVERSED)
+            });
+            if is_cursor_row {
+                return (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>();
+            }
+        }
+        String::new()
+    }
+
+    /// live 态 app：根下给定 children，`pinned_path` 钉住某路径，裸 cursor 恒 0。
+    fn live_app_pinned(children: Vec<DirNode>, pinned: Option<PathBuf>) -> App {
+        let mut root = DirNode::new_dir(PathBuf::from("/r"), "r".to_string());
+        root.size = children.iter().map(|c| c.size).sum();
+        root.children = children;
+        let mut app = App::new();
+        app.state = AppState::AnalyzingLive {
+            tree_root: root,
+            nav_path: Vec::new(),
+            cursor: 0,
+            cursor_stack: Vec::new(),
+            file_count: 0,
+            total_size: 0,
+            user_navigated: true,
+            pinned_path: pinned,
+        };
+        app
+    }
+
+    #[test]
+    fn draw_live_highlights_pinned_row_after_rearrange() {
+        // 评审发现的覆盖缺口：`draw_live` 消费 `effective_cursor` 这一行此前无任何测试，
+        // 把它改回裸 cursor 全部单测照样绿——而它正是"用户眼里高亮在哪"的唯一决定者。
+        // AE2 的渲染侧证据：目标被长大的兄弟挤到下方后，高亮必须跟着目标走。
+        let target = PathBuf::from("/r/target.bin");
+
+        // 重排前：target 最大 → 高亮就在它身上。
+        let before = live_app_pinned(
+            vec![file("/r/target.bin", 500), file("/r/sibling.bin", 10)],
+            Some(target.clone()),
+        );
+        assert!(
+            highlighted_row_of_live(&before).contains("target.bin"),
+            "重排前高亮应在钉住的目标上"
+        );
+
+        // 重排后：sibling 长大到 900，显示序变 [sibling, target]，裸 cursor 仍是 0。
+        let after = live_app_pinned(
+            vec![file("/r/target.bin", 500), file("/r/sibling.bin", 900)],
+            Some(target),
+        );
+        let row = highlighted_row_of_live(&after);
+        assert!(
+            row.contains("target.bin"),
+            "重排后高亮必须仍在目标上，实际高亮行：{row}"
+        );
+        assert!(
+            !row.contains("sibling.bin"),
+            "不得高亮挤到第 0 行的 sibling，实际高亮行：{row}"
+        );
+    }
+
+    #[test]
+    fn draw_live_without_pin_highlights_bare_cursor_row() {
+        // 对照：未钉住时高亮就是裸 cursor 所指的显示行（此处 0 → 当前最大项）。
+        let app = live_app_pinned(
+            vec![file("/r/target.bin", 500), file("/r/sibling.bin", 900)],
+            None,
+        );
+        assert!(
+            highlighted_row_of_live(&app).contains("sibling.bin"),
+            "未钉住时高亮应落在显示序 0（当前最大项）"
+        );
+    }
+
+    use super::{draw, draw_live, ATTRIBUTION_COL_WIDTH};
 
     use crate::app::{App, AppState};
     use ratatui::backend::TestBackend;

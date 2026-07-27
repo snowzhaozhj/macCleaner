@@ -56,6 +56,8 @@ pub enum AppState {
         /// 排序开销），而是渲染与按键各按路径求一次**有效光标**
         /// （`ui::analyzer::effective_cursor`）。陈旧路径（已切层/已剪除）自然退化为 no-op。
         /// 解除时机：手动移动光标、进出层、进入 `Sorting`（该状态整体被替换，钉住随之消失）。
+        /// "移动"以**真的发生了位移**为准：首行再按 `k`、末行再按 `j` 被守卫拦住、光标一格
+        /// 未动时保留钉住——没有位移就没有"用户已经移开"的语义（见 `boundary_noop_move_keeps_pin`）。
         pinned_path: Option<PathBuf>,
     },
     /// 正在排序（finalize 在后台线程执行）。
