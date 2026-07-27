@@ -185,44 +185,55 @@ pub(crate) struct NavTarget {
 /// 降序，于是跳转落错行、`Space` 标记到错误路径（评审 P1，见 lib.rs 的
 /// `settled_jump_lands_on_storage_index_after_delete_broke_desc_order`）。教训是"排序过"
 /// 是**时点**性质而非状态不变量，故坐标系改为由调用方按态显式指定，不再依赖那条假设。
+///
+/// 逐层用 `Path::starts_with`（**按组件**、天然到目录边界）找下一层，而不是把目标路径切成
+/// 段逐段下降：节点路径不保证"一段一层"，按段走会在压缩过的树上假失败。当前
+/// `IncrementalTreeBuilder` 按 `path.parent()` 插入故不压缩，但 GUI 侧同名翻译
+/// （`navpath.ts` 的 `ancestorPathsTo`）已按前缀实现——两面对同一概念必须给同一套失效
+/// 契约（R16），否则一面防、一面不防，将来引入压缩时只有一面静默假失败。
 /// 遍历用显式循环而非语言递归，深链（500 层）不爆栈。
 pub(crate) fn resolve_nav_to_path(
     root: &DirNode,
     target: &Path,
     display_order: bool,
 ) -> Option<NavTarget> {
-    // 目标须在根之下：根本身不是可定位的"行"（它是当前层容器而非层内项）。
-    let rel = target.strip_prefix(&root.path).ok()?;
+    // 目标须**严格**在根之下：根自身不是层内项，无落点。
+    if target == root.path || !target.starts_with(&root.path) {
+        return None;
+    }
     let mut node = root;
     let mut nav_path = Vec::new();
     let mut cursor_stack = Vec::new();
-    let mut walked = root.path.clone();
-    let mut segments = rel.components().peekable();
 
-    while let Some(seg) = segments.next() {
-        walked.push(seg);
-        // 按**路径**而非文件名匹配：同名兄弟不存在，但路径是权威且与清单同口径。
-        let stored = node.children.iter().position(|c| c.path == walked)?;
-        let cursor = if display_order {
-            crate::ui::analyzer::display_index_of(&node.children, stored)?
-        } else {
-            stored
-        };
-        if segments.peek().is_none() {
-            // 末段即目标：它是所在层的一行，不入 nav_path。
+    loop {
+        // 命中目标：它是所在层的一行，不入 nav_path。
+        if let Some(stored) = node.children.iter().position(|c| c.path == target) {
+            let cursor = cursor_coord(&node.children, stored, display_order)?;
             return Some(NavTarget { nav_path, cursor_stack, cursor });
         }
-        // 中间段必须是可下钻的目录，否则这条链在树里不成立。
+        // 否则找"是目标祖先"的那一项下降；找不到即整次失败（中间层缺失）。
+        let stored = node
+            .children
+            .iter()
+            .position(|c| target.starts_with(&c.path))?;
         let child = node.children.get(stored)?;
+        // "祖先"是文件（不可下钻）→ 这条链在树里不成立。
         if child.is_file {
             return None;
         }
         nav_path.push(stored);
-        cursor_stack.push(cursor);
+        cursor_stack.push(cursor_coord(&node.children, stored, display_order)?);
         node = child;
     }
-    // rel 为空（target == root）：根不是层内项，无落点。
-    None
+}
+
+/// 层内存储索引 → 该态的光标坐标（显示序或存储序本身），见 [`resolve_nav_to_path`]。
+fn cursor_coord(children: &[DirNode], stored: usize, display_order: bool) -> Option<usize> {
+    if display_order {
+        crate::ui::analyzer::display_index_of(children, stored)
+    } else {
+        Some(stored)
+    }
 }
 
 /// 两个分析态（`Analyzing` 稳定态 / `AnalyzingLive` 建树中）当下的树，及其**光标坐标系**
@@ -669,6 +680,48 @@ mod tests {
         assert_eq!(got.nav_path, vec![1], "nav_path 恒为存储索引，不受该开关影响");
         // 逐层下降经过的 big：存储索引 1、显示序 0 —— cursor_stack 也跟随坐标系。
         assert_eq!(got.cursor_stack, vec![1], "存储序模式下 cursor_stack 也是存储索引");
+    }
+
+    #[test]
+    fn resolves_through_compressed_path_nodes() {
+        // 与 GUI 侧 `navpath.test.ts` 的同名回归成对（R16：两面同一套失效契约）。
+        // 若某个节点的 path 一次跨了多段（如 `Library/Caches` 压成一个节点），按段逐段
+        // 下降会在这种树上假失败——整次不跳转，用户只看到"路径已不在分析树中"。
+        // 当前 `IncrementalTreeBuilder` 按 path.parent() 插入故不压缩，这条是**契约锚**：
+        // 将来任何压缩优化都不该让跳转静默失效。
+        let tree = dir(
+            "/r",
+            900,
+            vec![dir(
+                "/r/Library/Caches",
+                900,
+                vec![file("/r/Library/Caches/big.bin", 900)],
+            )],
+        );
+        let got = resolve_nav_to_path(&tree, &PathBuf::from("/r/Library/Caches/big.bin"), true)
+            .expect("压缩路径节点也应能解析");
+        assert_eq!(got.nav_path, vec![0]);
+        assert_eq!(got.cursor, 0);
+        // 压缩节点自身作为目标时留在根层。
+        let at_root = resolve_nav_to_path(&tree, &PathBuf::from("/r/Library/Caches"), true).unwrap();
+        assert!(at_root.nav_path.is_empty());
+    }
+
+    #[test]
+    fn sibling_with_shared_prefix_is_not_treated_as_ancestor() {
+        // 目录边界：`/r/bc.bin` 不得被当成 `/r/b` 的子项而误跳进 b 层。
+        // `Path::starts_with` 按组件比较，天然到边界——这条锁住它不被换成字符串前缀。
+        let tree = dir(
+            "/r",
+            910,
+            vec![
+                dir("/r/b", 10, vec![file("/r/b/x.bin", 10)]),
+                file("/r/bc.bin", 900),
+            ],
+        );
+        let got = resolve_nav_to_path(&tree, &PathBuf::from("/r/bc.bin"), true).unwrap();
+        assert!(got.nav_path.is_empty(), "bc.bin 是根的直接子项，不该下降进 /r/b");
+        assert_eq!(got.cursor, 0, "bc.bin 最大，显示序 0");
     }
 
     #[test]

@@ -30,6 +30,8 @@ function isUnder(target: string, ancestor: string): boolean {
  *
  * 逐层用**路径前缀**匹配下一层，而不是把目标路径按 `/` 切成段逐段下降：节点路径不保证
  * 一段一层（如 `Library/Caches` 可能压成一个节点），按段走会在这种树上假失败。
+ * TUI 侧同名翻译（`analyzer_ops.rs` 的 `resolve_nav_to_path`）用 `Path::starts_with` 走同一
+ * 套判据，两面因此有**同一套失效契约**（R16）；各自都留了压缩路径的回归锚。
  * 显式循环而非递归，深链不爆栈；不改动传入的树（纯函数）。
  */
 export function ancestorPathsTo(

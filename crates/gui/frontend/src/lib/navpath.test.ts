@@ -112,6 +112,7 @@ describe("ancestorPathsTo", () => {
   it("节点路径压缩多段时仍能解析（一段≠一层）", () => {
     // 真实树里 `Library/Caches` 可能是**一个**节点（中间目录只有一个子项时被压掉）。
     // 按 `/` 切段逐段下降会在这种树上假失败——回归锚：这正是初版实现踩的坑。
+    // TUI 侧有一条同形状的锚（`resolves_through_compressed_path_nodes`），两面成对（R16）。
     const compressed = dir("/home", [
       dir("/home/Library/Caches", [file("/home/Library/Caches/big.bin", 900)]),
     ]);
