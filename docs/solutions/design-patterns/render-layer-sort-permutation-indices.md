@@ -152,6 +152,7 @@ if let Some(&storage_idx) = order.get(cursor) {
 
 ## Related
 
+- [[sorted-is-a-point-in-time-property]] —— **本篇的必读补充**：本篇说"结构一旦冻结，置换可退化为恒等"，那篇讲的是**判断它是否真的冻结**。分析树在 `finalize` 之后仍被删除持续修改（`prune_paths` 重算 size 不重排），故"稳定态可省掉置换翻译"的推断不成立——曾据此让跳转落错行、标记到错误路径。
 - **源码**：`crates/tui/src/ui/analyzer.rs`（`size_desc_order`、`render_children_list` 的置换逻辑及其单元测试）、`crates/tui/src/lib.rs`（`handle_analyze_entry` 的跟随最大项、live 下钻/标记的坐标翻译、`SortDone` 收尾重置）、`crates/tui/src/app.rs`（`AppState::AnalyzingLive` / `Analyzing`）。
 - **GitHub Issue #3（已关闭）"perf: Analyzer 架构优化待办"** 中的子项 **#9「finalize() 递归排序异步化」**：该 todo 关注的是 finalize 阶段一次性原地递归排序在 100 万节点下阻塞主线程（200–500ms）。本模式的显示层置换是对同一问题的架构性回应——实时阶段完全不需要原地排序，只有收尾才排一次；若进一步把渲染改为视口内置换（Issue #4「render_children_list 视口优化」同处一个函数），连收尾的全量排序都可按需化。
 - 相关工作项见 `docs/ideation/2026-07-04-tui-ux-maturity.md` 的 #4（扫描中实时排序 + 跟随最大项）。

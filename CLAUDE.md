@@ -66,7 +66,8 @@ CLI 全局参数（`crates/cli/src/main.rs`）：`--dry-run`、`-y/--yes`（跳�
 
 - **统一标记集 `App.marked`（`HashSet<PathBuf>`）** 是 Results 与 Analyzer 共用的"待删路径"单一来源；所有删除只作用于它。
 - **显示序 vs 存储序**：增量树的 `children` 永远是发现顺序，实时按体积降序展示靠 `size_desc_order` 产出的**索引置换**表达；`cursor` 是显示坐标，`nav_path`/`depth_stack` 是存储坐标，跨系必经置换翻译且一律走 `.get()`（把流式重排的 TOCTOU 竞态降为 no-op）。详见 `docs/solutions/design-patterns/render-layer-sort-permutation-indices.md`。
-- 扫描/建树进行中**禁止按位置标记/删除**（列表在实时重排，会误标当下最大项）。
+- 扫描/建树进行中的标记/删除**一律按路径、不按裸位置**：列表在实时重排，`cursor` 是显示坐标，故位置动作前必经 `effective_cursor` 同步 + `path_at_display_index` 置换取值（漏掉即误标当下最大项）。曾因这个缺陷一刀切封锁过 live 态标记，现按路径根治后重新开放。
+- **"排序过"是时点性质，不是状态不变量**：`finalize` 后 children 按体积降序，但删除会打破它（`prune_paths` 重算 size 不重排）。任何"稳定态可省掉置换翻译"的推断都不成立——坐标系要显式指定（见 `analyzer_ops::resolve_nav_to_path` 的 `display_order`）。
 - 派生优先于冗余存储：已发现项数/总大小直接从 `scan_result` 派生，不单独维护。
 
 ## 开发流程（Compound Engineering）

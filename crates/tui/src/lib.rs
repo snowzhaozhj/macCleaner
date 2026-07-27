@@ -390,9 +390,9 @@ fn handle_key(
         app.show_help = false;
         return;
     }
-    // 大文件清单面板：模态且**只读**。打开时只响应滚动/关闭键，其余键（尤其 x 删除、
-    // Space/d 标记）一律吞掉不透传——这是 R6 只读边界的按键层守卫。鼠标侧的同一守卫在
-    // mouse.rs（覆盖层白名单），两侧缺一不可。
+    // 大文件清单面板：模态且**只读**。打开时只响应滚动/关闭键与只读跳转（Enter），其余键
+    // （尤其 x 删除、Space/d 标记）一律吞掉不透传——这是 R6 只读边界的按键层守卫。
+    // 鼠标侧的同一守卫在 mouse.rs（覆盖层白名单），两侧缺一不可。
     if app.large_files.is_some() {
         handle_large_files_key(app, key, modifiers);
         return;

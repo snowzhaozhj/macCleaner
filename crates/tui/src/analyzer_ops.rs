@@ -284,22 +284,25 @@ pub(crate) fn open_large_files_panel(app: &mut App) {
 
 /// 从大文件清单跳转到目标文件在树中所在层（U3）。
 ///
-/// 成功则关闭面板、写回程锚点、把导航坐标落到两态对应的 `AppState`，返回 `true`；
-/// 目标不在当前分析树中（已删除，或中间层缺失）则**一字不改导航状态**并写 `status_message`
-/// 说明原因，返回 `false`（KD7/KTD8：落在一个不是目标的地方比不动更危险）。
+/// 成功则关闭面板、写回程锚点、把导航坐标落到两态对应的 `AppState`；目标不在当前分析树中
+/// （已删除，或中间层缺失）则**一字不改导航状态**并写 `status_message` 说明原因
+/// （KD7/KTD8：落在一个不是目标的地方比不动更危险）。
+///
+/// 无返回值：成功与否都已完整表达在 `App` 上（面板开/关 + `status_message`），调用方
+/// 只有按键分发一处且不需要分支——曾返回 `bool` 却无人读，留着只会让人以为有第二条语义。
 ///
 /// **纯只读**：不写 `marked`、不参与预选、不新增任何删除授权路径（R5）。
-pub(crate) fn jump_from_large_files(app: &mut App) -> bool {
+pub(crate) fn jump_from_large_files(app: &mut App) {
     let Some(panel) = &app.large_files else {
-        return false;
+        return;
     };
     let Some(target) = panel.report.files.get(panel.cursor).map(|f| f.path.clone()) else {
-        return false;
+        return;
     };
     let anchor = (target.clone(), panel.cursor);
 
     let Some((tree_root, display_order)) = analyze_tree(&app.state) else {
-        return false;
+        return;
     };
     let Some(nav) = resolve_nav_to_path(tree_root, &target, display_order) else {
         // 保留面板：用户还要继续处理清单里的下一项（KD1）。
@@ -307,7 +310,7 @@ pub(crate) fn jump_from_large_files(app: &mut App) -> bool {
             "{} 已不在当前分析树中（可能已删除），未跳转",
             target.display()
         ));
-        return false;
+        return;
     };
 
     // 两态各自先处理"只有自己有"的字段，再把三元导航坐标交给**同一处**写入：
@@ -331,7 +334,7 @@ pub(crate) fn jump_from_large_files(app: &mut App) -> bool {
             *pinned_path = Some(target);
             (nav_path, cursor_stack, cursor)
         }
-        _ => return false,
+        _ => return,
     };
     *nav_path = nav.nav_path;
     *cursor_stack = nav.cursor_stack;
@@ -343,7 +346,6 @@ pub(crate) fn jump_from_large_files(app: &mut App) -> bool {
     // 出提示）、再对有效项按 Enter（成功），屏上仍挂着那条"未跳转"，与眼前已经切层的
     // 界面直接矛盾。与 `transition_to_sorting` 的"进入新状态即清瞬时提示"同一姿势。
     app.status_message = None;
-    true
 }
 
 /// 磁盘分析器键盘处理（Analyzing 状态，完成后的纯内存导航）
