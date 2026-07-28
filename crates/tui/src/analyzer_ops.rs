@@ -450,6 +450,28 @@ pub(crate) fn note_manual_nav(user_navigated: &mut bool, pinned_path: &mut Optio
     *pinned_path = None;
 }
 
+/// 位移到 `new`：**仅在光标真的动了**时才记手动导航（置 `user_navigated` + 解除钉住）。
+///
+/// `pinned_path` 的契约是「移动以真的发生了位移为准」（见 `AppState::AnalyzingLive` 的字段
+/// 文档）：末行再按 `G`、单子项层按 `PageDown` 都被 clamp 成原地不动，此时用户并没有"移开"，
+/// 钉住必须保留——否则下一次流式重排会把目标行挤走，而用户以为自己什么都没做。
+///
+/// 这条判定原先散落在各分支：`k`/`j` 靠 match guard 表达、滚轮靠 `scroll_cursor` 的返回值
+/// （`mouse.rs`），而翻页/首末行六个分支无条件解除，成了唯一漏判的一类。收敛成一处后
+/// 十个位置入口共用同一条判据，不再可能只改对其中几个。
+fn move_cursor_to(
+    new: usize,
+    cursor: &mut usize,
+    user_navigated: &mut bool,
+    pinned_path: &mut Option<PathBuf>,
+) {
+    if new == *cursor {
+        return;
+    }
+    *cursor = new;
+    note_manual_nav(user_navigated, pinned_path);
+}
+
 /// 把 `cursor` 同步为**有效光标**（钉住时即目标此刻所在的显示行），KTD2。
 ///
 /// 与 `note_manual_nav` 成对，且必须**先于**它：任何按位置动作（键盘位移、滚轮步进、
@@ -508,36 +530,35 @@ pub(crate) fn handle_analyzer_live_key(
                     *cursor += 1;
                     note_manual_nav(user_navigated, pinned_path);
                 }
-            // 翻页：PageDown / Ctrl+d 下移、PageUp / Ctrl+u 上移（均置 user_navigated 并解除钉住）
+            // 翻页：PageDown / Ctrl+d 下移、PageUp / Ctrl+u 上移。
+            // 一律经 `move_cursor_to`：被 clamp 成原地不动时不解除钉住（无位移就没有"用户已移开"）。
             KeyCode::PageDown => {
                 if len > 0 {
-                    *cursor = (*cursor + PAGE_STEP).min(len - 1);
-                    note_manual_nav(user_navigated, pinned_path);
+                    let new = (*cursor + PAGE_STEP).min(len - 1);
+                    move_cursor_to(new, cursor, user_navigated, pinned_path);
                 }
             }
             KeyCode::PageUp => {
-                *cursor = cursor.saturating_sub(PAGE_STEP);
-                note_manual_nav(user_navigated, pinned_path);
+                let new = cursor.saturating_sub(PAGE_STEP);
+                move_cursor_to(new, cursor, user_navigated, pinned_path);
             }
             KeyCode::Char('d') if modifiers.contains(KeyModifiers::CONTROL) => {
                 if len > 0 {
-                    *cursor = (*cursor + PAGE_STEP).min(len - 1);
-                    note_manual_nav(user_navigated, pinned_path);
+                    let new = (*cursor + PAGE_STEP).min(len - 1);
+                    move_cursor_to(new, cursor, user_navigated, pinned_path);
                 }
             }
             KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => {
-                *cursor = cursor.saturating_sub(PAGE_STEP);
-                note_manual_nav(user_navigated, pinned_path);
+                let new = cursor.saturating_sub(PAGE_STEP);
+                move_cursor_to(new, cursor, user_navigated, pinned_path);
             }
             // 跳转：Home / g 首行、End / G 末行
             KeyCode::Home | KeyCode::Char('g') => {
-                *cursor = 0;
-                note_manual_nav(user_navigated, pinned_path);
+                move_cursor_to(0, cursor, user_navigated, pinned_path);
             }
             KeyCode::End | KeyCode::Char('G') => {
                 if len > 0 {
-                    *cursor = len - 1;
-                    note_manual_nav(user_navigated, pinned_path);
+                    move_cursor_to(len - 1, cursor, user_navigated, pinned_path);
                 }
             }
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {

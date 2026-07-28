@@ -1809,11 +1809,52 @@ mod tests {
         );
     }
 
+    /// 三个超阈值文件同层的 live 树：`deep` 下 a(BIG*5) / b(BIG*4) / c(BIG*3)，
+    /// 故清单列 3 项、`deep` 层显示序为 [a, b, c]。用于把跳转落点放到**中间行**，
+    /// 让翻页/首末行六个键都真的产生位移（落在 0 行或末行时它们会被 clamp 成 no-op）。
+    fn live_app_with_three_big_files() -> App {
+        let mut deep = DirNode::new_dir(PathBuf::from("/r/deep"), "deep".into());
+        deep.children = vec![
+            DirNode::new_file(PathBuf::from("/r/deep/a.bin"), "a.bin".into(), BIG * 5),
+            DirNode::new_file(PathBuf::from("/r/deep/b.bin"), "b.bin".into(), BIG * 4),
+            DirNode::new_file(PathBuf::from("/r/deep/c.bin"), "c.bin".into(), BIG * 3),
+        ];
+        deep.size = BIG * 12;
+        live_app(vec![deep])
+    }
+
+    /// 带修饰键按一次（`press` 不带修饰键，Ctrl+d/u 走 modifiers 分支故需单独构造）。
+    fn press_ctrl(app: &mut App, key: KeyCode) {
+        let events = EventHandler::new();
+        handle_key(
+            app,
+            key,
+            KeyModifiers::CONTROL,
+            &events,
+            &mut None,
+            &mut None,
+            &mut None,
+        );
+    }
+
+    /// 打开清单、下移 `steps` 项后跳转，落点即清单第 `steps` 项。
+    fn jump_to_list_item(app: &mut App, steps: usize) {
+        press(app, KeyCode::Char('F'));
+        for _ in 0..steps {
+            press(app, KeyCode::Char('j'));
+        }
+        press(app, KeyCode::Enter);
+    }
+
     #[test]
-    fn every_paging_key_releases_pin() {
+    fn every_paging_key_releases_pin_when_cursor_actually_moves() {
         // 计划要求"逐入口列测试"：翻页/首末行这几个键也是位置动作，任一个漏了解除钉住，
         // 用户就会在自以为已经移开之后，被下一次流式重排把光标拉回目标（随后 Space 标错）。
         // 表驱动逐键覆盖，避免只测 j/k 就以为覆盖完了。
+        //
+        // 落点取**中间行**（清单第 2 项 b.bin → deep 层显示序 1）：这样上行键与下行键都真的
+        // 产生位移。若落在 0 行，`PageUp`/`Home` 会被 clamp 成 no-op，测的就不是"解除"而是
+        // 边界语义了（那条由 `boundary_noop_move_keeps_pin` 负责）。
         for key in [
             KeyCode::PageDown,
             KeyCode::PageUp,
@@ -1822,58 +1863,102 @@ mod tests {
             KeyCode::Home,
             KeyCode::End,
         ] {
-            let mut app = live_app_with_deep_big_file();
-            press(&mut app, KeyCode::Char('F'));
-            press(&mut app, KeyCode::Enter);
+            let mut app = live_app_with_three_big_files();
+            jump_to_list_item(&mut app, 1);
+            assert_eq!(
+                nav_of(&app).1,
+                1,
+                "前置条件：落点应在中间行，否则该键会被 clamp 成 no-op（{key:?}）"
+            );
             assert!(pinned_of(&app).is_some(), "前置条件：跳转后应处于钉住态（{key:?}）");
             press(&mut app, key);
             assert!(
                 pinned_of(&app).is_none(),
-                "{key:?} 是位置动作，必须解除钉住"
+                "{key:?} 产生了位移，必须解除钉住"
             );
         }
     }
 
     #[test]
     fn boundary_noop_move_keeps_pin() {
-        // 边界语义（刻意如此，非遗漏）：`k`/`Up` 在首行、`j`/`Down` 在末行都被守卫拦住、
-        // 光标一格未动，此时**保留**钉住——"解除"要的是用户真的移开了，而不是按了一下键。
-        // 这条与逐入口解除并不矛盾：没有位移就没有"用户已在别处"的语义。
-        // 跳转落点恰在 deep 层显示序 0（huge.bin 最大），故 `k` 正好命中首行边界。
-        let mut app = live_app_with_deep_big_file();
-        press(&mut app, KeyCode::Char('F'));
-        press(&mut app, KeyCode::Enter);
-        let pinned_before = pinned_of(&app);
-        assert!(pinned_before.is_some());
-        press(&mut app, KeyCode::Char('k')); // 首行再上移 → 守卫拦住，无位移
-        assert_eq!(
-            pinned_of(&app),
-            pinned_before,
-            "无位移的按键不改变钉住态（光标仍在用户看到的目标上）"
-        );
+        // 边界语义（刻意如此，非遗漏）：光标被守卫或 clamp 拦住、一格未动时**保留**钉住——
+        // "解除"要的是用户真的移开了，而不是按了一下键。没有位移就没有"用户已在别处"的语义。
+        // 漏掉这条判定的后果不是误删（`Space` 与渲染高亮同源），而是钉住悄悄失效：
+        // 用户按了个没让光标动的键，随后的流式重排就把目标行挤走了。
+        //
+        // 逐键覆盖两侧边界。上行键在首行、下行键在末行，各自都该是 no-op。
+        let first_row_keys = [
+            KeyCode::Char('k'),
+            KeyCode::Up,
+            KeyCode::PageUp,
+            KeyCode::Home,
+            KeyCode::Char('g'),
+        ];
+        let last_row_keys = [
+            KeyCode::Char('j'),
+            KeyCode::Down,
+            KeyCode::PageDown,
+            KeyCode::End,
+            KeyCode::Char('G'),
+        ];
+
+        // 落点在首行（清单首项 a.bin → deep 层显示序 0）
+        for key in first_row_keys {
+            let mut app = live_app_with_three_big_files();
+            jump_to_list_item(&mut app, 0);
+            let before = pinned_of(&app);
+            assert!(before.is_some(), "前置条件：跳转后应钉住（{key:?}）");
+            assert_eq!(nav_of(&app).1, 0, "前置条件：落点应在首行（{key:?}）");
+            press(&mut app, key);
+            assert_eq!(
+                pinned_of(&app),
+                before,
+                "{key:?} 在首行无位移，不得解除钉住"
+            );
+        }
+
+        // 落点在末行（清单第 3 项 c.bin → deep 层显示序 2）
+        for key in last_row_keys {
+            let mut app = live_app_with_three_big_files();
+            jump_to_list_item(&mut app, 2);
+            let before = pinned_of(&app);
+            assert!(before.is_some(), "前置条件：跳转后应钉住（{key:?}）");
+            assert_eq!(nav_of(&app).1, 2, "前置条件：落点应在末行（{key:?}）");
+            press(&mut app, key);
+            assert_eq!(
+                pinned_of(&app),
+                before,
+                "{key:?} 在末行无位移，不得解除钉住"
+            );
+        }
     }
 
     #[test]
-    fn ctrl_paging_keys_release_pin() {
-        // Ctrl+d / Ctrl+u 走 modifiers 分支，press() 不带修饰键故单独构造。
+    fn ctrl_paging_keys_respect_displacement_for_pin_release() {
+        // Ctrl+d / Ctrl+u 与其余翻页键同一判据：真位移才解除，被 clamp 则保留。
+        // 中间行出发 → 两者都位移；边界出发 → 各自那一侧是 no-op。
         for key in [KeyCode::Char('d'), KeyCode::Char('u')] {
-            let mut app = live_app_with_deep_big_file();
-            press(&mut app, KeyCode::Char('F'));
-            press(&mut app, KeyCode::Enter);
+            let mut app = live_app_with_three_big_files();
+            jump_to_list_item(&mut app, 1);
             assert!(pinned_of(&app).is_some());
-            let events = EventHandler::new();
-            handle_key(
-                &mut app,
-                key,
-                KeyModifiers::CONTROL,
-                &events,
-                &mut None,
-                &mut None,
-                &mut None,
-            );
+            press_ctrl(&mut app, key);
             assert!(
                 pinned_of(&app).is_none(),
-                "Ctrl+{key:?} 是翻页（位置动作），必须解除钉住"
+                "Ctrl+{key:?} 从中间行出发有位移，必须解除钉住"
+            );
+        }
+
+        // Ctrl+u 在首行、Ctrl+d 在末行：被 clamp 成 no-op，保留钉住。
+        for (key, steps) in [(KeyCode::Char('u'), 0), (KeyCode::Char('d'), 2)] {
+            let mut app = live_app_with_three_big_files();
+            jump_to_list_item(&mut app, steps);
+            let before = pinned_of(&app);
+            assert!(before.is_some());
+            press_ctrl(&mut app, key);
+            assert_eq!(
+                pinned_of(&app),
+                before,
+                "Ctrl+{key:?} 无位移，不得解除钉住"
             );
         }
     }
