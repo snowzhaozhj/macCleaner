@@ -42,7 +42,7 @@ fn title(panel: &LargeFilePanel) -> String {
         use std::fmt::Write as _;
         let _ = write!(out, " · 快照于 {count} 个文件");
     }
-    out.push_str(" (F/Esc 关闭) ");
+    out.push_str(" (Enter 跳到所在层 · F/Esc 关闭) ");
     out
 }
 
@@ -123,8 +123,8 @@ pub fn draw(f: &mut Frame, app: &App) {
                 ),
                 // 归因单元格与 analyzer 节点行共用同一构造（命中 = 字形 + 分类名，未命中留空）。
                 rows::attribution_span(attribution),
-                // 完整路径（home 缩写为 ~、过长中段省略）：只读面板不提供跳转，路径是用户
-                // 手动导航过去的唯一线索，故给完整路径而非仅文件名。
+                // 完整路径（home 缩写为 ~、过长中段省略）：清单跨层列出，路径是"它在哪"的
+                // 唯一线索，故给完整路径而非仅文件名（Enter 可据此跳到所在层）。
                 Span::styled(text::ellipsize_path(&file.path, path_width), path_style),
             ]))
         })
@@ -178,6 +178,13 @@ mod tests {
             title(&panel).contains("快照于 123456 个文件"),
             "扫描期必须标注快照时点，避免被误认为实时"
         );
+    }
+
+    #[test]
+    fn title_advertises_the_jump_key() {
+        // 跳转是本轮新增能力：面板标题必须把 Enter 说出来，否则用户发现不了它。
+        let t = title(&LargeFilePanel::new(report(3, 3), None));
+        assert!(t.contains("Enter"), "标题应告知 Enter 可跳转：{t}");
     }
 
     /// 在给定尺寸的终端里真渲染一次面板，返回屏幕文本（尺寸过小的情况只验不 panic）。

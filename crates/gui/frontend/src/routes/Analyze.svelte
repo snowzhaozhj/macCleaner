@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { tick } from "svelte";
   import { flip } from "svelte/animate";
   import {
     analyze,
@@ -13,6 +14,7 @@
     type NodeAttribution,
   } from "../lib/ipc";
   import { analyzeCommand, formatBytes, dirSegments } from "../lib/format";
+  import { ancestorPathsTo } from "../lib/navpath";
   import { withViewTransition } from "../lib/transition";
   import { nextToast, dismissToast, type ToastState } from "../lib/toast";
   import Shell from "../lib/Shell.svelte";
@@ -46,6 +48,16 @@
   let confirmItems = $state<ConfirmItem[] | null>(null);
   let deletingPath = $state("");
   let toast = $state<ToastState>(null);
+  /**
+   * 上次从大文件清单跳转的目标路径（KTD5）。
+   *
+   * GUI 没有光标概念，"定位"靠给目标行加持久高亮 + 把它滚进视野。持久而非一闪而过：
+   * 用户跳过来是要**处理**这一项（勾选/审查），高亮得一直标着它是谁。下一次导航
+   * （`enter` / `gotoTrail`）即清除——那时用户已离开这个落点，高亮就成了误导。
+   */
+  let jumpedPath = $state<string | null>(null);
+  /** 删除完成后 +1，触发展开中的大文件清单重取（U7）。 */
+  let largeFilesReloadToken = $state(0);
 
   const analyzing = $derived(phase === "analyzing");
 
@@ -126,10 +138,10 @@
 
   async function startAnalyze() {
     tree = null;
-    navPaths = [];
     marked = new Map();
-    expanded = new Set();
-    initializedReviews = new Set();
+    // 换层三件套（含清落点高亮）走唯一入口：重新分析等于回到根层，若在这里手写重置就会
+    // 漏掉 jumpedPath——上一轮的落点高亮会跨轮次残留，指向一个属于旧树的路径。
+    goToLevel([]);
     fileCount = 0;
     totalSize = 0;
     error = null;
@@ -162,17 +174,53 @@
     void cancelScan();
   }
 
-  function enter(node: DirNode) {
-    if (node.is_file || node.children.length === 0) return;
-    expanded = new Set();
-    initializedReviews = new Set();
-    navPaths = [...navPaths, node.path];
-  }
-
-  function gotoTrail(paths: string[]) {
+  /**
+   * 换层这一动作本身：清掉属于旧层的展开态与审查挂载，落下新的 `navPaths`，并按本次
+   * 是否为跳转设置落点高亮。
+   *
+   * 三个入口（`enter` 下钻 / `gotoTrail` 面包屑 / `jumpToPath` 清单跳转）共用它。收敛的
+   * 要点在 `jumpedPath`：KTD5 要求"下一次导航即清除高亮"，而这条约束只有落在**所有**换层
+   * 入口上才成立——各写一遍就迟早漏掉一个，留下指向已离开层的幽灵高亮。
+   */
+  function goToLevel(paths: string[], jumped: string | null = null) {
     expanded = new Set();
     initializedReviews = new Set();
     navPaths = paths;
+    jumpedPath = jumped;
+  }
+
+  function enter(node: DirNode) {
+    if (node.is_file || node.children.length === 0) return;
+    goToLevel([...navPaths, node.path]);
+  }
+
+  function gotoTrail(paths: string[]) {
+    goToLevel(paths);
+  }
+
+  /**
+   * 从大文件清单跳到目标文件所在层（U6）：导航切到该层、目标行持久高亮并滚入视野。
+   *
+   * 返回 `false` 表示目标已不在**前端**树中（前端删除只剪自己那份树，而清单读后端权威槽，
+   * 后端不回剪，故这不是理论风险）。此时导航状态一字不改，由清单行内提示原因（KD7/KTD8）：
+   * 落在一个不是目标的层比不动更危险。
+   *
+   * **纯只读**：不写 marked、不参与预选、不触碰任何删除授权状态（R5）。
+   */
+  function jumpToPath(path: string): boolean {
+    const ancestors = ancestorPathsTo(tree, path);
+    if (ancestors === null) return false;
+    goToLevel(ancestors, path);
+    // 滚入视野：等 Svelte 把新层渲染出来后再找目标行（此刻它还不在 DOM 里）。
+    void scrollJumpTargetIntoView(path);
+    return true;
+  }
+
+  async function scrollJumpTargetIntoView(path: string) {
+    await tick();
+    document
+      .querySelector(`[data-node-path="${CSS.escape(path)}"]`)
+      ?.scrollIntoView({ block: "center", behavior: "smooth" });
   }
 
   function toggleReview(path: string) {
@@ -231,6 +279,16 @@
         recovery: evidence.recovery,
       };
     });
+  }
+
+  /**
+   * 路径是否仍在**前端**树中（U7 给大文件清单的过滤判据）。
+   *
+   * 清单读后端权威树，而删除只剪前端这份——两者会分叉。据此过滤即让"清单里有、树里没了"
+   * 的情形在展示前就消掉，也让跳转的失败率不因删除而升高。
+   */
+  function existsInTree(path: string): boolean {
+    return ancestorPathsTo(tree, path) !== null;
   }
 
   // 原地剪树：移除 deleted 路径的节点并沿链回减各祖先 size（不重新 analyze）
@@ -307,6 +365,12 @@
         }
       }
       initializedReviews = nextInitializedReviews;
+      // 跳转落点若已被删，高亮就指向一个不存在的行——连同标记一起清掉。
+      if (jumpedPath && wasDeleted(jumpedPath, deleted)) {
+        jumpedPath = null;
+      }
+      // 让展开中的大文件清单重取（U7）：删掉的文件不该还列在待办队列里。
+      largeFilesReloadToken += 1;
       // 与 Clean 一致的诚实提示：已移废纸篓、可在访达恢复（R10，单实例）。
       toast = nextToast(toast, deleted.length, freed);
     }
@@ -426,7 +490,14 @@
             {@const canEnter = !node.is_file && node.children.length > 0}
             {@const isExpanded = expanded.has(node.path)}
             {@const panelId = reviewPanelId(node.path)}
-            <li class="node" class:marked={isMarked} animate:flip={{ duration: 200 }}>
+            {@const isJumped = jumpedPath === node.path}
+            <li
+              class="node"
+              class:marked={isMarked}
+              class:jumped={isJumped}
+              data-node-path={node.path}
+              animate:flip={{ duration: 200 }}
+            >
               <div class="row">
                 <label class="check">
                   <input
@@ -478,7 +549,12 @@
             </li>
           {/each}
         </ul>
-        <LargeFiles />
+        <LargeFiles
+          onJump={jumpToPath}
+          currentPath={jumpedPath}
+          reloadToken={largeFilesReloadToken}
+          {existsInTree}
+        />
         <SkippedNoPermission {skipped} />
       {/if}
     {/if}
@@ -596,6 +672,14 @@
   }
   .node:hover {
     background: var(--surface-raised);
+  }
+  /* 跳转落点（KTD5）：GUI 无光标，故用左侧 accent 竖条 + 淡底把"就是这一项"标出来。
+     持久到下一次导航；与 .marked 的危险色区分——定位是中性事实，不是待删状态。
+     声明在 .marked **之前**：两者同时命中时待删的危险底色应胜出（同特异性下后者赢），
+     竖条仍保留，故"这是我跳来的那一项"与"它已被标记"两个信息并存。 */
+  .node.jumped {
+    background: color-mix(in oklch, var(--accent) 10%, transparent);
+    box-shadow: inset 2px 0 0 var(--accent);
   }
   .node.marked {
     background: color-mix(in oklch, var(--state-danger) 14%, transparent);

@@ -36,6 +36,38 @@ pub(crate) fn path_at_display_index(children: &[DirNode], display_idx: usize) ->
         .map(|c| c.path.clone())
 }
 
+/// 底层存储索引 → 显示序索引（`size_desc_order` 的**逆**置换）。
+///
+/// 与 `path_at_display_index` 成对：那条是"屏上第几行是谁"，这条是"这一项画在第几行"。
+/// 从清单跳转（U1）持有的是路径/存储索引，而 cursor 一律是显示坐标，故需要这条反向翻译。
+/// 存储索引越界返回 `None`（沿用跨系翻译一律兜底的姿势）。
+pub(crate) fn display_index_of(children: &[DirNode], stored_idx: usize) -> Option<usize> {
+    size_desc_order(children)
+        .iter()
+        .position(|&stored| stored == stored_idx)
+}
+
+/// **有效光标**：钉住路径命中当前层则返回它此刻的显示序，否则返回原 `cursor`（KTD2）。
+///
+/// 这是钉住的全部实现——渲染与按键各调用一次，故流式重排后目标"自己"移到新行，
+/// 不需要在 `handle_analyze_entry` 里逐事件改写 cursor（那条路径每个目录项都跑一次）。
+/// 钉住路径已切层或已被剪除时自然退化为 no-op（延续跨系取值一律兜底、把 TOCTOU 降为
+/// no-op 的既有教训）。
+pub(crate) fn effective_cursor(
+    children: &[DirNode],
+    pinned: Option<&PathBuf>,
+    cursor: usize,
+) -> usize {
+    let Some(pinned) = pinned else {
+        return cursor;
+    };
+    children
+        .iter()
+        .position(|c| &c.path == pinned)
+        .and_then(|stored| display_index_of(children, stored))
+        .unwrap_or(cursor)
+}
+
 pub(crate) fn resolve_node<'a>(root: &'a DirNode, nav_path: &[usize]) -> &'a DirNode {
     let mut node = root;
     for &idx in nav_path {
@@ -279,21 +311,25 @@ pub fn draw(f: &mut Frame, app: &App) {
 
 /// `AnalyzingLive` 状态渲染：增量构建中的可导航界面
 pub fn draw_live(f: &mut Frame, app: &App) {
-    let (tree_root, nav_path, cursor, file_count, total_size) = match &app.state {
+    let (tree_root, nav_path, cursor, file_count, total_size, pinned_path) = match &app.state {
         AppState::AnalyzingLive {
             tree_root,
             nav_path,
             cursor,
             file_count,
             total_size,
+            pinned_path,
             ..
-        } => (tree_root, nav_path, *cursor, *file_count, *total_size),
+        } => (tree_root, nav_path, *cursor, *file_count, *total_size, pinned_path.as_ref()),
         _ => return,
     };
     let marked = &app.marked;
 
     let node = resolve_node(tree_root, nav_path);
     let breadcrumb_names = build_breadcrumb_names(tree_root, nav_path);
+    // 钉住：高亮行与滚动窗口都用**有效光标**，故流式重排时目标行自己移到新位置（KTD2/R11）。
+    // 窗口起点必须同源——否则目标行会滑出视野，用户仍然看不到它。
+    let cursor = effective_cursor(&node.children, pinned_path, cursor);
 
     // 3 段布局：header(3) / 列表(Min) / footer(1)
     let [header_area, list_area, footer_area] = chrome::three_row_layout(f.area());
@@ -471,9 +507,155 @@ mod tests {
         assert!(size_desc_order(&[]).is_empty());
     }
 
+    // --- U2 钉住：按路径求有效光标 ---
+
+    use super::{display_index_of, effective_cursor};
+
+    #[test]
+    fn display_index_of_is_inverse_of_size_desc_order() {
+        // 存储序 [10, 30, 20] → 显示序 [b(1), c(2), a(0)]。
+        let children = vec![file("a", 10), file("b", 30), file("c", 20)];
+        assert_eq!(display_index_of(&children, 1), Some(0), "最大项画在第 0 行");
+        assert_eq!(display_index_of(&children, 2), Some(1));
+        assert_eq!(display_index_of(&children, 0), Some(2));
+        assert_eq!(display_index_of(&children, 9), None, "越界存储索引应兜底 None");
+    }
+
+    #[test]
+    fn effective_cursor_without_pin_returns_raw_cursor() {
+        let children = vec![file("a", 10), file("b", 30)];
+        assert_eq!(effective_cursor(&children, None, 1), 1, "未钉住时原样返回");
+    }
+
+    #[test]
+    fn effective_cursor_follows_pinned_path_across_rearrange() {
+        // AE2：跳转后目标在第 0 行；同层另一项体积增长排到它之前，有效光标随目标下移。
+        let target = PathBuf::from("target");
+        let mut children = vec![file("target", 500), file("sibling", 10)];
+        assert_eq!(
+            effective_cursor(&children, Some(&target), 0),
+            0,
+            "初始：target 最大，显示序 0"
+        );
+
+        // sibling 长大到 900：显示序变为 [sibling, target]
+        children[1] = file("sibling", 900);
+        assert_eq!(
+            effective_cursor(&children, Some(&target), 0),
+            1,
+            "重排后有效光标应随 target 下移到第 1 行，而非仍指第 0 行的 sibling"
+        );
+    }
+
+    #[test]
+    fn effective_cursor_degrades_to_noop_for_stale_pin() {
+        // 钉住路径不在当前层（已切层或已被剪除）→ 退化为原 cursor，不 panic。
+        let children = vec![file("a", 10), file("b", 30)];
+        let gone = PathBuf::from("removed");
+        assert_eq!(effective_cursor(&children, Some(&gone), 1), 1);
+        // 空层同样兜底
+        assert_eq!(effective_cursor(&[], Some(&gone), 0), 0);
+    }
+
     // --- U3 归因渲染（只读认知标注）---
 
-    use super::{draw, ATTRIBUTION_COL_WIDTH};
+    /// 渲染 `draw_live` 一次，返回被**高亮**（光标行）的那一行所含的文本。
+    ///
+    /// 靠 `theme::cursor_highlight` 的两种表达定位：有色终端下它设背景色，`NO_COLOR` 下
+    /// 改用 `REVERSED` 修饰符——两者都认，故本测试不受环境色彩开关影响。
+    /// 比断言整屏文本更精确：它回答的正是"用户眼里高亮的是哪一项"。
+    fn highlighted_row_of_live(app: &App) -> String {
+        use ratatui::style::{Color, Modifier};
+
+        let backend = TestBackend::new(100, 20);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| draw_live(f, app)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        for y in 0..buf.area.height {
+            // 判据取 `theme::cursor_highlight` 的两种表达：有色终端设 DarkGray 背景，
+            // `NO_COLOR` 下改用 REVERSED——两者都认，故不受环境色彩开关影响。
+            // 不能只判"背景非默认"：ratatui 把普通单元格写成 `bg(Color::Reset)`，
+            // 它与 `Style::default().bg`（None）并不相等，会把标题行也误判成光标行。
+            let is_cursor_row = (0..buf.area.width).any(|x| {
+                let style = buf[(x, y)].style();
+                style.bg == Some(Color::DarkGray)
+                    || style.add_modifier.contains(Modifier::REVERSED)
+            });
+            if is_cursor_row {
+                return (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>();
+            }
+        }
+        String::new()
+    }
+
+    /// live 态 app：根下给定 children，`pinned_path` 钉住某路径，裸 cursor 恒 0。
+    fn live_app_pinned(children: Vec<DirNode>, pinned: Option<PathBuf>) -> App {
+        let mut root = DirNode::new_dir(PathBuf::from("/r"), "r".to_string());
+        root.size = children.iter().map(|c| c.size).sum();
+        root.children = children;
+        let mut app = App::new();
+        app.state = AppState::AnalyzingLive {
+            tree_root: root,
+            nav_path: Vec::new(),
+            cursor: 0,
+            cursor_stack: Vec::new(),
+            file_count: 0,
+            total_size: 0,
+            user_navigated: true,
+            pinned_path: pinned,
+        };
+        app
+    }
+
+    #[test]
+    fn draw_live_highlights_pinned_row_after_rearrange() {
+        // 评审发现的覆盖缺口：`draw_live` 消费 `effective_cursor` 这一行此前无任何测试，
+        // 把它改回裸 cursor 全部单测照样绿——而它正是"用户眼里高亮在哪"的唯一决定者。
+        // AE2 的渲染侧证据：目标被长大的兄弟挤到下方后，高亮必须跟着目标走。
+        let target = PathBuf::from("/r/target.bin");
+
+        // 重排前：target 最大 → 高亮就在它身上。
+        let before = live_app_pinned(
+            vec![file("/r/target.bin", 500), file("/r/sibling.bin", 10)],
+            Some(target.clone()),
+        );
+        assert!(
+            highlighted_row_of_live(&before).contains("target.bin"),
+            "重排前高亮应在钉住的目标上"
+        );
+
+        // 重排后：sibling 长大到 900，显示序变 [sibling, target]，裸 cursor 仍是 0。
+        let after = live_app_pinned(
+            vec![file("/r/target.bin", 500), file("/r/sibling.bin", 900)],
+            Some(target),
+        );
+        let row = highlighted_row_of_live(&after);
+        assert!(
+            row.contains("target.bin"),
+            "重排后高亮必须仍在目标上，实际高亮行：{row}"
+        );
+        assert!(
+            !row.contains("sibling.bin"),
+            "不得高亮挤到第 0 行的 sibling，实际高亮行：{row}"
+        );
+    }
+
+    #[test]
+    fn draw_live_without_pin_highlights_bare_cursor_row() {
+        // 对照：未钉住时高亮就是裸 cursor 所指的显示行（此处 0 → 当前最大项）。
+        let app = live_app_pinned(
+            vec![file("/r/target.bin", 500), file("/r/sibling.bin", 900)],
+            None,
+        );
+        assert!(
+            highlighted_row_of_live(&app).contains("sibling.bin"),
+            "未钉住时高亮应落在显示序 0（当前最大项）"
+        );
+    }
+
+    use super::{draw, draw_live, ATTRIBUTION_COL_WIDTH};
 
     use crate::app::{App, AppState};
     use ratatui::backend::TestBackend;
