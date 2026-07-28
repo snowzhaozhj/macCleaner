@@ -102,5 +102,6 @@ fn analyze_tree(state: &AppState) -> Option<(&DirNode, bool)> {
 ## Related
 
 - [[render-layer-sort-permutation-indices]] —— 姊妹文档，立下"显示序只在渲染层、跨系必经置换"的规矩；本篇补的是"结构是否真的冻结"这条它未覆盖的边界。
+- [[state-transition-silently-swaps-coordinate-system]] —— 第三面：本篇讲同一时刻两套坐标系怎么翻译，那篇讲坐标系**整体被状态转换换掉**、且换它的不在用户视线里。
 - [[streaming-aggregation-key-is-action-granularity]] —— 同一枚硬币的第三面：身份键要选实体（路径）而非展示维度。
 - [[analyze-unknown-path-deletion-fail-closed]] —— 本次 bug 只造成"删错目标"而非"越权删除"，靠的正是那篇的 fail-closed 授权链：展示坐标只负责找到路径，不能决定 safety 或替代授权身份。
