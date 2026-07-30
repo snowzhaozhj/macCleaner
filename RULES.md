@@ -39,7 +39,7 @@
 | Gradle Cache | `~/.gradle/caches` | Safe | 是 | Gradle 依赖/构建缓存被清空，下次构建按需重新下载；不影响 gradle.properties 等配置与密钥 | 无需操作，下次构建自动重新下载 | — | Gradle |
 | DerivedData | `~/Library/Developer/Xcode/DerivedData` | Moderate | 是 | Xcode 项目构建缓存被清空，下次构建为全量冷编译、耗时较长 | 在 Xcode 重新构建项目（Cmd+B），首次为全量冷编译 | — | Xcode |
 | Pods | `Pods/` | Moderate | 是 | 该项目的 CocoaPods 依赖被清空，需重新安装 | 在项目目录运行 pod install | 旁有 `Podfile` | CocoaPods |
-| Docker Desktop Data | `~/Library/Containers/com.docker.docker/Data/vms` | Risky | 是 | 删除后全部本地镜像、容器和命名卷丢失，命名卷内的数据（如数据库）不可恢复 | 镜像可重新 pull/build；命名卷内数据无法恢复 | — | Docker |
+| Docker Desktop Data | `~/Library/Containers/com.docker.docker/Data/vms` | Risky | 否 | 删除后全部本地镜像、容器和命名卷丢失，命名卷内的数据（如数据库）不可恢复 | 镜像可重新 pull/build；命名卷内数据无法恢复 | — | Docker |
 | Docker buildx Cache | `~/.docker/buildx` | Safe | 是 | buildx 构建缓存被清空，下次构建按需重建；不影响镜像/容器/卷 | 无需操作，下次构建自动重建 | — | Docker |
 | Maven Repository | `~/.m2/repository` | Safe | 是 | 已下载的依赖被清空，下次构建按需重新下载 | 无需操作，下次构建自动重新下载 | — | Java |
 | Homebrew Cache | `~/Library/Caches/Homebrew` | Safe | 是 | 已下载的安装包缓存被清空，下次安装/升级按需重新下载 | 无需操作，下次 brew 操作自动重新下载 | — | Homebrew |
@@ -47,7 +47,7 @@
 | Cargo Cache | `~/.cargo/registry`<br>`~/.cargo/git` | Safe | 是 | 已下载的 crate 缓存被清空，下次构建按需重新下载 | 无需操作，下次 cargo build 自动重新下载 | — | Rust |
 | npm/pnpm/yarn Cache | `~/.npm/_cacache`<br>`~/Library/pnpm/store`<br>`~/.yarn/cache` | Safe | 是 | 包管理器全局缓存被清空，下次安装按需重新下载 | 无需操作，下次 install 自动重新下载 | — | Node.js |
 | pip Cache | `~/Library/Caches/pip` | Safe | 是 | pip 下载缓存被清空，下次安装按需重新下载 | 无需操作，下次 pip install 自动重新下载 | — | Python |
-| Xcode Archives | `~/Library/Developer/Xcode/Archives` | Risky | 是 | 归档含已发布 App 的 dSYM，删除后无法再符号化线上崩溃日志，不可再生 | 不可恢复（除非保留了对应构建的 dSYM 备份） | — | Xcode |
-| Android AVD | `~/.android/avd` | Risky | 是 | 模拟器镜像被删除，其中已安装的应用与配置状态丢失，需重建并重新配置 | 在 Android Studio 重新创建 AVD 并重装应用/环境 | — | Android |
+| Xcode Archives | `~/Library/Developer/Xcode/Archives` | Risky | 否 | 归档含已发布 App 的 dSYM，删除后无法再符号化线上崩溃日志，不可再生 | 不可恢复（除非保留了对应构建的 dSYM 备份） | — | Xcode |
+| Android AVD | `~/.android/avd` | Risky | 否 | 模拟器镜像被删除，其中已安装的应用与配置状态丢失，需重建并重新配置 | 在 Android Studio 重新创建 AVD 并重装应用/环境 | — | Android |
 | Android SDK Temp | `~/Library/Android/sdk/.temp` | Safe | 是 | SDK 临时文件被删除，不影响已安装的 SDK 组件 | 无需操作，SDK 操作时按需重建 | — | Android |
 | JetBrains Cache | `~/Library/Caches/JetBrains` | Safe | 是 | IDE 缓存与索引被清空，下次启动会重建索引、首次略慢；不影响项目与配置 | 无需操作，IDE 启动时自动重建索引 | — | JetBrains |

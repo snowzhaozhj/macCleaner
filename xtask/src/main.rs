@@ -114,13 +114,25 @@ fn push_table(out: &mut String, rules: &[CleanRule], home: &Path) {
             cell(&r.name),
             fmt_patterns(r, home),
             fmt_safety(r.safety),
-            if r.preselect { "是" } else { "否" },
+            if effective_preselect(r) { "是" } else { "否" },
             cell(&r.impact),
             cell(&r.recovery),
             fmt_markers(&r.root_markers),
             cell(&r.category),
         );
     }
+}
+
+/// 规则实际是否默认勾选——必须与 `ScanItem::new` 的运行时语义一致：
+/// `selected = safety != Risky && rule.preselect`。
+///
+/// **不能直接打印 `r.preselect`。** 三条 Risky 规则（Docker Desktop Data、
+/// Xcode Archives、Android AVD）的 TOML 都没写 `preselect`，而该字段
+/// `#[serde(default = "default_true")]`，于是原样打印会让透明度页宣称这三条
+/// 最不可恢复的规则「默认预选 = 是」——与本页自己的图例「Risky 默认不勾选」
+/// 直接矛盾。两道漂移门禁都放不过这种错：文件与生成器一致，错的是生成器。
+fn effective_preselect(r: &CleanRule) -> bool {
+    r.safety != SafetyLevel::Risky && r.preselect
 }
 
 fn fmt_safety(s: SafetyLevel) -> &'static str {
@@ -165,4 +177,53 @@ fn fmt_markers(markers: &[RootMarker]) -> String {
 /// 转义表格单元格：`|` 会破坏列，换行会破坏行——分别转义/替换为 `<br>`。
 fn cell(s: &str) -> String {
     s.replace('|', "\\|").replace('\n', "<br>")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_preselect;
+    use mc_core::models::SafetyLevel;
+    use mc_core::rules::all_rules;
+
+    /// 契约测试：透明度页的「默认预选」列必须与运行时预选语义一致。
+    ///
+    /// 这条存在的理由是一次真实缺陷：生成器原样打印 `r.preselect`，而三条 Risky
+    /// 规则的 TOML 未写该字段、serde 默认 true，于是 RULES.md 宣称 Docker 命名卷、
+    /// Xcode Archives、Android AVD「默认预选 = 是」，与同页图例直接矛盾——偏偏错在
+    /// 最不可恢复的三条上。两道 CI 漂移门禁都放行了：文件与生成器一致，错的是生成器。
+    /// 故门禁挡不住这类错，只有对着运行时语义的断言能挡。
+    #[test]
+    fn risky_rules_never_shown_as_preselected() {
+        let risky: Vec<_> = all_rules()
+            .into_iter()
+            .filter(|r| r.safety == SafetyLevel::Risky)
+            .collect();
+        assert!(
+            !risky.is_empty(),
+            "规则集里应存在 Risky 规则，否则本测试失去意义（规则表被改空？）"
+        );
+        for r in &risky {
+            assert!(
+                !effective_preselect(r),
+                "Risky 规则「{}」在透明度页被标为默认预选，但运行时 ScanItem::new \
+                 永不预选 Risky——页面在最危险的规则上撒谎",
+                r.name
+            );
+        }
+    }
+
+    /// 反向覆盖：非 Risky 且 `preselect = true` 的规则应显示为预选，
+    /// 避免上一条测试被「一律返回 false」这种偷懒实现满足。
+    #[test]
+    fn non_risky_preselected_rules_shown_as_preselected() {
+        let shown = all_rules()
+            .into_iter()
+            .filter(|r| r.safety != SafetyLevel::Risky && r.preselect)
+            .filter(effective_preselect)
+            .count();
+        assert!(
+            shown > 0,
+            "应有非 Risky 且预选的规则显示为「是」，否则 effective_preselect 可能被写成恒 false"
+        );
+    }
 }

@@ -1,7 +1,7 @@
 # Release：在推送 v* tag 时构建 release 二进制、生成 SHA256 校验和，
 # 并用 GitHub 官方 action 产出 SLSA build provenance attestation
 # （证明「这个二进制确实由本仓库这条 workflow 构建」，供下游验真）。
-# 用 macOS runner——mc 是 Mac 工具，需在 macOS 上产出可运行的二进制。
+# 用 macOS runner——maccleaner 是 Mac 工具，需在 macOS 上产出可运行的二进制。
 name: Release
 
 on:
@@ -26,20 +26,6 @@ jobs:
       - name: 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable
 
-      # tag 与 manifest 版本一致性：只用 GITHUB_REF_NAME 拼文件名的话，推 v0.2.0
-      # 却忘改 Cargo.toml 会产出名为 v0.2.0、`--version` 仍报旧版的二进制。
-      # 用 `--version` 直接问二进制自己，避免解析 metadata 时取错包
-      # （workspace 里 packages[0] 是 mc-core，不是 maccleaner）。
-      - name: 校验 tag 与二进制版本一致
-        run: |
-          TAG_VERSION="${GITHUB_REF_NAME#v}"
-          BIN_VERSION=$(cargo run --release -q -p maccleaner -- --version | awk '{print $NF}')
-          if [ "$TAG_VERSION" != "$BIN_VERSION" ]; then
-            echo "tag 版本 ${TAG_VERSION} 与二进制版本 ${BIN_VERSION} 不一致" >&2
-            echo "请同步 Cargo.toml、crates/gui/tauri.conf.json、crates/gui/frontend/package.json" >&2
-            exit 1
-          fi
-
       - name: 测试
         run: cargo test --workspace
 
@@ -53,10 +39,40 @@ jobs:
       - name: 构建 release 二进制
         run: cargo build --release -p maccleaner
 
+      # tag 与二进制版本一致性：只用 GITHUB_REF_NAME 拼文件名的话，推 v0.2.0
+      # 却忘改 Cargo.toml 会产出名为 v0.2.0、`--version` 仍报旧版的二进制。
+      #
+      # 两个刻意的选择：
+      # ① 校验放在构建**之后**并直接执行产物，而非 `cargo run`——要验的就是那个
+      #    即将被打包的二进制本身，中间再编译一次等于验了个可能不同的东西。
+      # ② 显式 `shell: bash` + `set -euo pipefail`。workflow 默认 shell 是
+      #    `bash -e`，**不含 pipefail**（已实测），故 `$(prog | awk …)` 里 prog
+      #    崩掉时管道退出码取自 awk（成功）、-e 不触发、变量静默变空串。空串会让
+      #    比较给出指向错误原因的报错，且若 tag 也解析为空就直接静默放行。
+      - name: 校验 tag 与二进制版本一致
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          BIN_VERSION=$(./target/release/maccleaner --version | awk '{print $NF}')
+          if [ -z "$BIN_VERSION" ]; then
+            echo "无法从二进制读出版本号（--version 输出为空或格式已变）" >&2
+            exit 1
+          fi
+          if [ "$TAG_VERSION" != "$BIN_VERSION" ]; then
+            echo "tag 版本 ${TAG_VERSION} 与二进制版本 ${BIN_VERSION} 不一致" >&2
+            echo "请同步 Cargo.toml、crates/gui/tauri.conf.json、crates/gui/frontend/package.json" >&2
+            exit 1
+          fi
+
       # 打包二进制 + 生成 SHA256 校验和（下游可据此核对下载完整性）。
+      # 同样显式 pipefail：打包/校验和任一环失败都必须响亮失败，
+      # 绝不能产出空档或半档 tarball 还照样发布。
       - name: 打包与校验和
         id: package
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist
           TARBALL="maccleaner-${GITHUB_REF_NAME}-macos.tar.gz"
           tar -czf "dist/${TARBALL}" -C target/release maccleaner

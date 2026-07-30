@@ -100,13 +100,9 @@ pub fn run(cli: &Cli) -> Result<()> {
 
     // 4. 确认（除非 --yes）
     let items: Vec<_> = if cli.yes {
-        // --yes 仅清理 safe 级别的项目
-        result
-            .categories
-            .iter()
-            .flat_map(|c| c.items.iter())
-            .filter(|i| i.selected)
-            .collect()
+        // `--yes` 删已预选项（即非 Risky 且规则允许预选），与 selected_items() 同源——
+        // 别在此处内联复制 filter，那会让同一语义有两份实现、各自漂移。
+        result.selected_items()
     } else {
         // 交互确认
         let selected: Vec<_> = result.selected_items();

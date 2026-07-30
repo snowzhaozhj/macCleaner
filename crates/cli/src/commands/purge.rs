@@ -85,12 +85,8 @@ pub fn run(cli: &Cli) -> Result<()> {
     }
 
     let items: Vec<_> = if cli.yes {
-        result
-            .categories
-            .iter()
-            .flat_map(|c| c.items.iter())
-            .filter(|i| i.selected)
-            .collect()
+        // 同 clean：走 selected_items() 唯一入口，不内联复制 filter。
+        result.selected_items()
     } else {
         let selected: Vec<_> = result.selected_items();
         let selected_size: u64 = selected.iter().map(|i| i.size).sum();

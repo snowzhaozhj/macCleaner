@@ -25,7 +25,7 @@ cargo clippy --fix --allow-dirty --allow-staged
 cargo bench -p mc-core                       # criterion 基准（scan_purge_bench）
 ```
 
-CLI 全局参数（`crates/cli/src/main.rs`）：`--dry-run`、`-y/--yes`（跳过确认，删除**已预选项**即非 Risky；help/注释里的「仅 safe」措辞不准）、`--permanent`（永久删除而非移废纸篓）、`--json`。
+CLI 全局参数（`crates/cli/src/main.rs`）：`--dry-run`、`-y/--yes`（跳过确认，删除**已预选项**即非 Risky 且规则允许预选；help 文案与该语义由 `yes_help_matches_preselect_semantics` 契约测试钉住）、`--permanent`（永久删除而非移废纸篓）、`--json`。
 
 ## 架构
 
@@ -39,10 +39,11 @@ CLI 全局参数（`crates/cli/src/main.rs`）：`--dry-run`、`-y/--yes`（跳�
 
 ### 核心数据流：Engine + ProgressReporter
 
-所有 UI 都经 `engine::Engine`（`scan_clean` / `scan_purge` / `scan_uninstall` / `clean` / `dry_run`）这一薄 facade 调用核心。引擎与 UI 通过 **`progress::ProgressReporter` trait 解耦**：核心只 `on_event(ProgressEvent)` 并查询 `is_cancelled()`，不知道对端是 CLI 进度条还是 TUI。
+所有 UI 都经 `engine::Engine`（`scan_clean` / `scan_purge` / `scan_uninstall` / `clean` / `dry_run`）这一薄 facade 调用核心。引擎与 UI 通过 **`progress::ProgressReporter` trait 解耦**：核心只 `on_event(ProgressEvent)` 并查询 `is_cancelled()`，不知道对端是哪个界面。
 
 - CLI：命令内实现 reporter（indicatif 进度条）。
 - TUI：`reporter::TuiReporter` 把事件通过 `crossbeam-channel` 送回主线程。扫描/清理跑在 `thread::spawn` 后台线程（用 `catch_unwind` 包裹，保证 panic 也回发 `Error` 事件解卡），主事件循环 `select` 合并键盘/进度/analyze/sort 四路 channel。
+- GUI：`crates/gui/src/reporter.rs` 的 `TauriReporter` 与 `TuiReporter` 同构，事件经 Tauri event sink 送到前端。
 - **取消是协作式**：`TuiReporter` 在 `cancelled` 置位后直接丢弃事件，避免残留事件在返回菜单/下次扫描时污染 `scan_result`（`reporter.rs` 有专门测试）。
 
 磁盘分析（Analyze）**不走** `ProgressReporter`，而是独立的 `AnalyzeEvent` channel + `IncrementalTreeBuilder` 增量建树，因为它是流式导航视图而非规则匹配清理。
