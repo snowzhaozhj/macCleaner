@@ -108,6 +108,19 @@ macCleaner 的清理规则内置于二进制、随发布审计与测试。你可
 `~/.config/maccleaner/rules.toml` 追加**本地叠加规则**，让 `maccleaner clean` / `maccleaner purge`
 扫描到内置规则未覆盖的目录——无需等待发版。
 
+> **v0.1.0 前的本地状态不会被读取。** 首发前二进制名为 `mc`，两条状态路径相应是
+> `~/.config/mc/rules.toml` 与 `~/.local/state/mc/history.jsonl`。v0.1.0 起改为
+> `maccleaner/`，且**不读旧路径、不自动搬迁**——首发前没有外部用户，兼容层是为
+> 不存在的用户付的永久成本。若你此前从源码跑过 `mc` 并留下这两个文件，手动移动即可：
+>
+> ```bash
+> mv ~/.config/mc ~/.config/maccleaner
+> mv ~/.local/state/mc ~/.local/state/maccleaner
+> ```
+>
+> 不移动没有副作用：叠加规则不生效（回退到纯内置规则），旧的撤销账本读不到
+> （`maccleaner undo` 只能撤销新版本产生的清理）。旧目录不会被自动删除。
+
 ### 格式
 
 ```toml
