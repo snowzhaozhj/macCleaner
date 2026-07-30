@@ -1,6 +1,6 @@
-//! `mc history` 子命令 + clean/purge 完成后写账本的薄封装（issue #24）。
+//! `maccleaner history` 子命令 + clean/purge 完成后写账本的薄封装（issue #24）。
 //!
-//! 展示是纯读：把 `~/.local/state/mc/history.jsonl` 逐行读回，按时间列出每次清理的
+//! 展示是纯读：把 `~/.local/state/maccleaner/history.jsonl` 逐行读回，按时间列出每次清理的
 //! 「多久以前 / 类型 / 释放量 / 条数」，末尾给累计。写账本的实际序列化在 `mc_core::history`，
 //! 这里只负责"拿到清理报告后追加一条 + 失败优雅降级"。
 

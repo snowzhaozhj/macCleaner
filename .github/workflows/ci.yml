@@ -1,5 +1,5 @@
 # 基础 CI：构建、测试、lint，外加「RULES.md 漂移门禁」。
-# 用 macOS runner——mc 是 Mac 工具，规则里含 macOS 专属路径，且部分逻辑
+# 用 macOS runner——maccleaner 是 Mac 工具，规则里含 macOS 专属路径，且部分逻辑
 # （setiopolicy_np、废纸篓）仅在 macOS 下有意义。
 name: CI
 

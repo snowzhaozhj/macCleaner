@@ -2,7 +2,7 @@
   /**
    * 「开发清理」路由（move 7 第一段 / plan 020）。以 Clean.svelte 为蓝本复用其
    * 稳定三区 + rAF 批处理 + 删除信任链，唯一实质差异是**用户选定的目标目录**（F1）：
-   * 默认 `~/`（与 CLI `mc purge` 一致，R3），可经原生目录选择器改选（R4）。
+   * 默认 `~/`（与 CLI `maccleaner purge` 一致，R3），可经原生目录选择器改选（R4）。
    * 不自动开扫——进入即 idle 态（R2：选目录是本路由的「首屏问题」，与 Clean 的自动答不同）。
    */
   import { onMount } from "svelte";
@@ -301,7 +301,7 @@
   });
 
   onMount(() => {
-    // 默认目标 = 用户主目录（R3，与 CLI `mc purge` 默认一致）。失败不阻断——
+    // 默认目标 = 用户主目录（R3，与 CLI `maccleaner purge` 默认一致）。失败不阻断——
     // 目标留空时「开始扫描」禁用，用户仍可经选择器指定目录（R5）。
     void userHome()
       .then((home) => {
@@ -357,7 +357,7 @@
           knownOrder={KNOWN_PURGE_CATEGORIES}
           {scanning}
           onToggle={toggle}
-          cliCommand={`mc purge ${shellQuote(target)}`}
+          cliCommand={`maccleaner purge ${shellQuote(target)}`}
           cliNote="清理该目录下全部可安全释放项"
         />
         {#if phase === "results" && items.length === 0 && !error}

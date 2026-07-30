@@ -14,12 +14,12 @@ build-release:
 
 [group('运行')]
 run:
-    cargo run -p mc
+    cargo run -p maccleaner
 
 # 运行 CLI 子命令，如 `just cli clean --dry-run`
 [group('运行')]
 cli *ARGS:
-    cargo run -p mc -- {{ARGS}}
+    cargo run -p maccleaner -- {{ARGS}}
 
 [group('测试 / Lint')]
 test *ARGS:

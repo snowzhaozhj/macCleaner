@@ -13,6 +13,6 @@ pub mod undo;
 pub fn print_user_rules_notice() {
     let count = mc_core::rules::user_rules().len();
     if count > 0 {
-        eprintln!("已加载 {count} 条用户叠加规则（~/.config/mc/rules.toml）\n");
+        eprintln!("已加载 {count} 条用户叠加规则（~/.config/maccleaner/rules.toml）\n");
     }
 }

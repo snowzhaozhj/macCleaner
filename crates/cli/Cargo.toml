@@ -1,11 +1,11 @@
 [package]
-name = "mc"
+name = "maccleaner"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "mc"
+name = "maccleaner"
 path = "src/main.rs"
 
 [dependencies]

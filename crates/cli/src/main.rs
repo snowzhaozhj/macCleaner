@@ -1,7 +1,11 @@
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
-#[command(name = "mc", about = "macCleaner — 快速、安全的 Mac 清理工具", version)]
+#[command(
+    name = "maccleaner",
+    about = "macCleaner — 快速、安全的 Mac 清理工具",
+    version
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,

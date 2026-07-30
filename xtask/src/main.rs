@@ -5,7 +5,7 @@
 //! ```
 //!
 //! `gen-rules` 把 `mc_core::rules::all_rules()` 投影成人类可读的 `RULES.md`
-//! （规则透明度页）。这是**纯数据投影**——不改安全模型、不新增 `mc` 子命令，
+//! （规则透明度页）。这是**纯数据投影**——不改安全模型、不新增 `maccleaner` 子命令，
 //! 只把编译进二进制的清理规则表导出成 Markdown，供审计与信任建设。
 //!
 //! CI 有一道「漂移门禁」：跑本命令后 `git diff --exit-code RULES.md`，
@@ -80,7 +80,7 @@ fn render(home: &Path) -> String {
     out.push_str("<!-- 本文件由 xtask 自动生成：`cargo run -p xtask -- gen-rules`。请勿手改；改规则请改 crates/core/src/*_rules.toml，再重跑生成。 -->\n\n");
     out.push_str("# 清理规则透明度\n\n");
     out.push_str(
-        "本页把编译进 `mc` 二进制的**全部清理规则**逐条列出——路径模式、安全等级、删除影响、\
+        "本页把编译进 `maccleaner` 二进制的**全部清理规则**逐条列出——路径模式、安全等级、删除影响、\
 恢复方式、项目根守卫、分类。目的是让任何人无需读代码即可审计「这个工具到底会动哪些文件、\
 为什么安全」。内容由源规则表机械投影而成，与二进制行为一一对应（CI 有漂移门禁保证同步）。\n\n",
     );
@@ -94,11 +94,11 @@ fn render(home: &Path) -> String {
     );
 
     out.push_str("## 系统缓存与日志（Clean）\n\n");
-    out.push_str("`mc clean` 使用的规则：按精确路径匹配系统缓存、日志、临时文件。\n\n");
+    out.push_str("`maccleaner clean` 使用的规则：按精确路径匹配系统缓存、日志、临时文件。\n\n");
     push_table(&mut out, &clean, home);
 
     out.push_str("\n## 开发产物（Purge）\n\n");
-    out.push_str("`mc purge <dir>` 使用的规则：按目录名剪枝匹配开发依赖与构建产物，命中需满足「项目根守卫」以消除误报。\n\n");
+    out.push_str("`maccleaner purge <dir>` 使用的规则：按目录名剪枝匹配开发依赖与构建产物，命中需满足「项目根守卫」以消除误报。\n\n");
     push_table(&mut out, &purge, home);
 
     out

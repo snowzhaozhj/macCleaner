@@ -1,6 +1,6 @@
 //! 只读清理账本（issue #24）。
 //!
-//! 每次 clean/purge 成功删除后，向 `~/.local/state/mc/history.jsonl` **追加**一行 JSON
+//! 每次 clean/purge 成功删除后，向 `~/.local/state/maccleaner/history.jsonl` **追加**一行 JSON
 //! （JSONL：一行一条，append 不覆盖），记录本次回收的时间/类型/各分类/总量/成功路径。
 //! 数据源是清理报告里**只含成功项**的部分（`CleanReport` success 项 == `CleaningDone.deleted_paths`），
 //! 故账本天然只记真正被删掉的东西。
@@ -144,14 +144,14 @@ impl HistoryEntry {
     }
 }
 
-/// 账本文件默认路径：`~/.local/state/mc/history.jsonl`。
+/// 账本文件默认路径：`~/.local/state/maccleaner/history.jsonl`。
 ///
 /// 显式拼 `.local/state`（而非 `dirs::state_dir`）：后者在 macOS 上返回 `None`，
 /// 而 issue 明确要求这个跨平台一致的落点。
 #[must_use]
 pub fn default_path() -> PathBuf {
     crate::platform::get_home_dir()
-        .join(".local/state/mc/history.jsonl")
+        .join(".local/state/maccleaner/history.jsonl")
 }
 
 /// 选出要恢复的账本条目（CLI `mc undo` 与 GUI 撤销共享的单一真源）。
@@ -297,7 +297,7 @@ mod tests {
     fn record_appends_one_line_per_call() {
         let dir = tempdir().unwrap();
         // 用嵌套子目录验证 record 会自动建父目录。
-        let path = dir.path().join("state/mc/history.jsonl");
+        let path = dir.path().join("state/maccleaner/history.jsonl");
 
         let e1 = HistoryEntry {
             run_id: "r1".into(),
@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn load_missing_file_returns_empty() {
-        let loaded = load(Path::new("/nonexistent/mc/history.jsonl"));
+        let loaded = load(Path::new("/nonexistent/maccleaner/history.jsonl"));
         assert!(loaded.is_empty(), "文件不存在应返回空 Vec（首次使用的正常态）");
     }
 
@@ -388,8 +388,8 @@ mod tests {
     fn default_path_points_to_local_state() {
         let p = default_path();
         assert!(
-            p.ends_with(".local/state/mc/history.jsonl"),
-            "默认路径应落在 ~/.local/state/mc/history.jsonl，实际: {p:?}"
+            p.ends_with(".local/state/maccleaner/history.jsonl"),
+            "默认路径应落在 ~/.local/state/maccleaner/history.jsonl，实际: {p:?}"
         );
     }
 
