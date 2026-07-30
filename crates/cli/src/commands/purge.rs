@@ -63,7 +63,7 @@ pub fn run(cli: &Cli) -> Result<()> {
     super::print_user_rules_notice();
     let result = Engine::scan_purge(&path, &reporter)?;
 
-    // 扫描期间因权限跳过的路径单列展示，引导 mc doctor（#23）。
+    // 扫描期间因权限跳过的路径单列展示，引导 maccleaner doctor（#23）。
     print_skipped(&reporter);
 
     if result.file_count == 0 {
@@ -130,7 +130,7 @@ pub fn run(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
-/// 展示「跳过（需授权）」区：列出扫描时因权限读不到的路径并引导 mc doctor。
+/// 展示「跳过（需授权）」区：列出扫描时因权限读不到的路径并引导 maccleaner doctor。
 /// 无跳过则完全静默。
 fn print_skipped(reporter: &CliReporter) {
     let Ok(skipped) = reporter.skipped.lock() else {
@@ -143,7 +143,7 @@ fn print_skipped(reporter: &CliReporter) {
     for path in skipped.iter() {
         eprintln!("  {}", path.display());
     }
-    eprintln!("运行 mc doctor 查看磁盘访问权限与授权引导。\n");
+    eprintln!("运行 maccleaner doctor 查看磁盘访问权限与授权引导。\n");
 }
 
 fn print_purge_summary(result: &ScanResult) {

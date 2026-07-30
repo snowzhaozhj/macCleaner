@@ -32,7 +32,7 @@ pub fn run(cli: &Cli) -> Result<()> {
 
     if entries.is_empty() {
         println!("暂无清理记录。");
-        println!("运行 mc clean 或 mc purge 清理后，回收趋势会在此累计。");
+        println!("运行 maccleaner clean 或 maccleaner purge 清理后，回收趋势会在此累计。");
         return Ok(());
     }
 

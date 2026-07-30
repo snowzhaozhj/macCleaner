@@ -1,6 +1,6 @@
-//! `mc orphans` 子命令：反向卸载——扫描父 App 已不存在的孤儿残留（issue #27 / beat-mole #5）。
+//! `maccleaner orphans` 子命令：反向卸载——扫描父 App 已不存在的孤儿残留（issue #27 / beat-mole #5）。
 //!
-//! 与 `mc uninstall`（正向：选一个已装 App 卸载它的残留）互补：本命令全局扫描 `~/Library`，
+//! 与 `maccleaner uninstall`（正向：选一个已装 App 卸载它的残留）互补：本命令全局扫描 `~/Library`，
 //! 列出没有主人的残留。**孤儿一律不预选**（`AppResolver::scan_orphans` 决定）——App 已卸载但
 //! 用户可能故意保留数据，故不默认删、不 `--yes` 自动删，须用户显式勾选要删的项。
 

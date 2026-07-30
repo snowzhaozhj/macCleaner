@@ -275,7 +275,7 @@ test("每个删除都携带 onEvent 通道（流式回执前置）", async ({ pa
   expect(calls[0].args.onEvent).toBe("[Channel]");
 });
 
-test("move 6 展开审查面孔：完整路径 + 命令行等价 mc clean + 在 Finder 中显示触发 reveal_in_finder", async ({
+test("move 6 展开审查面孔：完整路径 + 命令行等价 maccleaner clean + 在 Finder 中显示触发 reveal_in_finder", async ({
   page,
 }) => {
   const target = "/Library/Caches/deep/nested/file.bin";
@@ -291,7 +291,7 @@ test("move 6 展开审查面孔：完整路径 + 命令行等价 mc clean + 在 
 
   // 命令行等价出口：一次呈现、诚实标注（现存真实命令，不假造 --only）。
   await expect(page.getByText("命令行等价")).toBeVisible();
-  await expect(page.getByText("mc clean", { exact: true })).toBeVisible();
+  await expect(page.getByText("maccleaner clean", { exact: true })).toBeVisible();
 
   // 折叠→展开：点分类头进入审查面孔。
   await page.getByRole("button", { name: /系统缓存/ }).click();

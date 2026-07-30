@@ -1,4 +1,4 @@
-//! `mc doctor` 子命令（issue #23）：只读诊断磁盘访问权限。
+//! `maccleaner doctor` 子命令（issue #23）：只读诊断磁盘访问权限。
 //!
 //! 探测一组需要 Full Disk Access 的标准路径，区分可读 / 缺授权 / 不存在，
 //! 给出克制的授权引导。纯只读——绝不修改任何系统状态。
@@ -51,7 +51,7 @@ pub fn run(cli: &Cli) -> Result<()> {
         println!("\n如需让 mc 读取上述区域，可在");
         println!("  系统设置 > 隐私与安全性 > 完全磁盘访问权限");
         println!("中为你的终端（或 mc）开启访问后重试。");
-        println!("mc doctor 只做只读诊断，不会修改任何系统设置。");
+        println!("maccleaner doctor 只做只读诊断，不会修改任何系统设置。");
     }
 
     Ok(())

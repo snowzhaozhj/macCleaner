@@ -97,7 +97,7 @@ test("R2 Purge：idle（默认目标 ~/）→ 见『选择目录』+『开始扫
   await page.getByRole("navigation", { name: "功能切换" }).getByRole("button", { name: "开发清理", exact: true }).click();
 
   await openPalette(page);
-  // Purge 挂载即默认目标 ~/（与 CLI mc purge 一致）→ idle 即可扫描。
+  // Purge 挂载即默认目标 ~/（与 CLI maccleaner purge 一致）→ idle 即可扫描。
   await expect(page.getByRole("option", { name: "选择目录" })).toBeVisible();
   await expect(page.getByRole("option", { name: "开始扫描" })).toBeVisible();
   // 取消扫描不应在 idle 出现（仅 scanning）。

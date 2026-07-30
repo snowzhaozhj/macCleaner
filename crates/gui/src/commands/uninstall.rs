@@ -2,7 +2,7 @@
 //! `bundle_id`）；② `resolve_leftovers` 对选定应用解析 `~/Library` 残留、与 app bundle 合成
 //! 一份可审查 `ScanResult` 存入 `last_uninstall`；③ `uninstall` 移废纸篓删。
 //!
-//! 镜像 CLI `mc uninstall` 的数据流（非 TUI——TUI 从不解析残留）。取项复用
+//! 镜像 CLI `maccleaner uninstall` 的数据流（非 TUI——TUI 从不解析残留）。取项复用
 //! `clean::select_by_paths`、授权闸复用 `commands::authorize_deletion`，不复制逻辑（KTD1）。
 
 use std::collections::HashSet;
