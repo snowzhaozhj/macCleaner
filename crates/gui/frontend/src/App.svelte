@@ -96,7 +96,10 @@
 <div class="shell">
   <header class="titlebar">
     <div class="brand">
-      <span class="logo">mc</span>
+      <!-- 徽标即命令名（与 CLI/「命令行等价」出口一致）；标题承载产品名。
+           二者分工不同，故改名后徽标必须同步——同屏出现 `mc` 与
+           `maccleaner purge` 两种叫法会让用户不知道该在终端敲哪个。 -->
+      <span class="logo">maccleaner</span>
       <span class="title">macCleaner</span>
     </div>
     {#if boot === "ready"}

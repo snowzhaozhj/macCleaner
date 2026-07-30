@@ -1,6 +1,6 @@
 //! 只读清理账本（issue #24）。
 //!
-//! 每次 clean/purge 成功删除后，向 `~/.local/state/mc/history.jsonl` **追加**一行 JSON
+//! 每次 clean/purge 成功删除后，向 `~/.local/state/maccleaner/history.jsonl` **追加**一行 JSON
 //! （JSONL：一行一条，append 不覆盖），记录本次回收的时间/类型/各分类/总量/成功路径。
 //! 数据源是清理报告里**只含成功项**的部分（`CleanReport` success 项 == `CleaningDone.deleted_paths`），
 //! 故账本天然只记真正被删掉的东西。
@@ -48,7 +48,7 @@ pub struct CategoryStat {
 /// 一条可确定性恢复的映射：原始路径 → 移入废纸篓后的落点（含 inode 身份）。
 ///
 /// 只有 Trash 删除且落点+inode 捕获成功的成功项才产生此映射（见 `cleaner::Cleaner::move_to_trash`）。
-/// `mc undo` 据此把 `trashed_to` 放回 `original`，并用 `trashed_ino` 校验废纸篓里的名字仍是当初那个文件
+/// `maccleaner undo` 据此把 `trashed_to` 放回 `original`，并用 `trashed_ino` 校验废纸篓里的名字仍是当初那个文件
 /// （macOS 清空后复用名字，仅凭路径会误恢复无关同名文件）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RestoreEntry {
@@ -74,7 +74,7 @@ pub struct HistoryEntry {
     pub deleted_paths: Vec<PathBuf>,
     /// 可确定性恢复的映射（原始路径 → 废纸篓落点）。只含 Trash 删除且捕获到落点的成功项，
     /// 故通常是 `deleted_paths` 的子集。`#[serde(default)]` 保证 #24 已写入的旧账本行
-    /// （无此字段）仍能加载——旧行 `restorable` 为空，`mc undo` 对其降级到 Finder 放回。
+    /// （无此字段）仍能加载——旧行 `restorable` 为空，`maccleaner undo` 对其降级到 Finder 放回。
     #[serde(default)]
     pub restorable: Vec<RestoreEntry>,
 }
@@ -144,23 +144,23 @@ impl HistoryEntry {
     }
 }
 
-/// 账本文件默认路径：`~/.local/state/mc/history.jsonl`。
+/// 账本文件默认路径：`~/.local/state/maccleaner/history.jsonl`。
 ///
 /// 显式拼 `.local/state`（而非 `dirs::state_dir`）：后者在 macOS 上返回 `None`，
 /// 而 issue 明确要求这个跨平台一致的落点。
 #[must_use]
 pub fn default_path() -> PathBuf {
     crate::platform::get_home_dir()
-        .join(".local/state/mc/history.jsonl")
+        .join(".local/state/maccleaner/history.jsonl")
 }
 
-/// 选出要恢复的账本条目（CLI `mc undo` 与 GUI 撤销共享的单一真源）。
+/// 选出要恢复的账本条目（CLI `maccleaner undo` 与 GUI 撤销共享的单一真源）。
 ///
 /// - 给定 `run_id`：精确匹配该次运行（即便它无可恢复映射，也交由调用方给出降级提示）。
 ///   GUI 回执撤销**必须**走这条：账本是 CLI/GUI 共享文件，只有按回执自身 `run_id` 精确命中
-///   才能保证撤销的是"这张回执那次"，而非被终端 `mc clean` 或后续清理写入的更新条目劫持。
+///   才能保证撤销的是"这张回执那次"，而非被终端 `maccleaner clean` 或后续清理写入的更新条目劫持。
 /// - 未给定：取**最近一条含可恢复映射**的条目（跳过无映射的旧记录，避免"undo 却说没东西可恢复"）。
-///   CLI `mc undo`（无参）用此默认。
+///   CLI `maccleaner undo`（无参）用此默认。
 #[must_use]
 pub fn select_entry<'a>(
     entries: &'a [HistoryEntry],
@@ -190,7 +190,7 @@ pub fn record(entry: &HistoryEntry, path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 成功清理后写账本（CLI `mc clean/purge` 与 GUI 共享的旁路写入真源）。
+/// 成功清理后写账本（CLI `maccleaner clean/purge` 与 GUI 共享的旁路写入真源）。
 ///
 /// **旁路观测语义**：账本是清理的旁路记录，不是清理的一部分。
 /// - 无成功项 → 不写、返回 `None`（避免空记录污染账本）。
@@ -297,7 +297,7 @@ mod tests {
     fn record_appends_one_line_per_call() {
         let dir = tempdir().unwrap();
         // 用嵌套子目录验证 record 会自动建父目录。
-        let path = dir.path().join("state/mc/history.jsonl");
+        let path = dir.path().join("state/maccleaner/history.jsonl");
 
         let e1 = HistoryEntry {
             run_id: "r1".into(),
@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn load_missing_file_returns_empty() {
-        let loaded = load(Path::new("/nonexistent/mc/history.jsonl"));
+        let loaded = load(Path::new("/nonexistent/maccleaner/history.jsonl"));
         assert!(loaded.is_empty(), "文件不存在应返回空 Vec（首次使用的正常态）");
     }
 
@@ -388,8 +388,8 @@ mod tests {
     fn default_path_points_to_local_state() {
         let p = default_path();
         assert!(
-            p.ends_with(".local/state/mc/history.jsonl"),
-            "默认路径应落在 ~/.local/state/mc/history.jsonl，实际: {p:?}"
+            p.ends_with(".local/state/maccleaner/history.jsonl"),
+            "默认路径应落在 ~/.local/state/maccleaner/history.jsonl，实际: {p:?}"
         );
     }
 
@@ -463,7 +463,7 @@ mod tests {
         assert_eq!(loaded[0].deleted_paths, vec![PathBuf::from("/old/x")]);
     }
 
-    // --- select_entry：CLI mc undo 与 GUI 撤销共享的选取真源（从 cli/undo.rs 上提）---
+    // --- select_entry：CLI maccleaner undo 与 GUI 撤销共享的选取真源（从 cli/undo.rs 上提）---
 
     fn sel_entry(run_id: &str, restorable: Vec<&str>) -> HistoryEntry {
         HistoryEntry {

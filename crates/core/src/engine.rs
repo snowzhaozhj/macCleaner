@@ -27,7 +27,7 @@ impl Engine {
     /// 列出已安装应用（同步，含 `bundle_id`）。facade 平价：委托 `AppResolver::list_apps`，无逻辑。
     ///
     /// GUI Uninstall 走此同步路径而非 `scan_uninstall` 流式：后者的 `Found` 事件丢弃
-    /// `bundle_id`，而残留解析（`find_leftovers`）必须要它。CLI `mc uninstall` 同理用它。
+    /// `bundle_id`，而残留解析（`find_leftovers`）必须要它。CLI `maccleaner uninstall` 同理用它。
     #[must_use]
     pub fn list_apps() -> Vec<AppInfo> {
         AppResolver::list_apps()

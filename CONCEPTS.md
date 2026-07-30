@@ -40,7 +40,7 @@ macCleaner 对外暴露四个顶层命令，互为对照——前三个按规则
 Analyze 不按清理规则筛选，用户可标记任意文件或目录；因此 `evidence_for_path(path) == None` 只表示“没有规则证据”，**不表示 Safe**。Analyze 发起删除时统一走 `deletion_evidence_for_path(s)`：仅信任随二进制审计、测试过的内置规则，用户叠加规则不能把任意路径降为 Safe/Moderate；未知路径保守归为 Risky、展示通用数据丢失与废纸篓恢复边界，并强制 type-to-confirm。多条规则同时命中时以最高风险优先、同级取最具体规则；`DirName` 还必须命中真实目录并满足 `root_markers`，不能仅凭文件名降低风险。GUI 与 TUI 必须消费这同一个核心分类入口，禁止各自设置本地 Safe fallback；真正启动删除前还要再次分类，且口令只授权确认框当时已展示为 Risky 的具体路径——任何后来升级的路径都必须先展示新证据并重新确认。
 
 ### 用户叠加规则（User Overlay Rules）
-用户在 `~/.config/mc/rules.toml` 追加的本地清理规则，扩展 `mc clean` / `mc purge` 的**扫描发现范围**，无需等待发版补规则。与内置规则的关键区别在于**信任边界**：用户规则只能让扫描"看见"更多目录，其自声明的属性（safety/preselect）**不被信任**。`scan_clean`/`scan_purge` 采用它（`clean_rules()`/`purge_rules()` + `user_rules()`），但 `deletion_evidence_for_path` 仍只信 `builtin_rules()`（见 [Analyze 未知路径]）。加载层四重护栏：① 无条件强制 `preselect = false`（永不被 `--yes`/默认勾选自动删除）；② 无条件强制 `safety = Risky`——自声明 safety 未经审计，若沿用会被 TUI `select_all_safe`（按 `safety != Risky` 全选）扫入待删集并以普通确认放行，绕过 type-to-confirm，故一律降为最保守档；③ **fail-closed**——坏 TOML 或任一条 `DirName` 规则缺 `root_markers` 守卫即整文件跳过（退化纯内置）；④ `DirName` 必配守卫（`sibling`/`inside`）。按 pattern 类型天然分流：`Exact` 归 clean 策略、`DirName` 归 purge 策略（purge 亦处理 base 目录下的 `Exact`）。成功加载时 CLI 在扫描前提示条数。
+用户在 `~/.config/maccleaner/rules.toml` 追加的本地清理规则，扩展 `maccleaner clean` / `maccleaner purge` 的**扫描发现范围**，无需等待发版补规则。与内置规则的关键区别在于**信任边界**：用户规则只能让扫描"看见"更多目录，其自声明的属性（safety/preselect）**不被信任**。`scan_clean`/`scan_purge` 采用它（`clean_rules()`/`purge_rules()` + `user_rules()`），但 `deletion_evidence_for_path` 仍只信 `builtin_rules()`（见 [Analyze 未知路径]）。加载层四重护栏：① 无条件强制 `preselect = false`（永不被 `--yes`/默认勾选自动删除）；② 无条件强制 `safety = Risky`——自声明 safety 未经审计，若沿用会被 TUI `select_all_safe`（按 `safety != Risky` 全选）扫入待删集并以普通确认放行，绕过 type-to-confirm，故一律降为最保守档；③ **fail-closed**——坏 TOML 或任一条 `DirName` 规则缺 `root_markers` 守卫即整文件跳过（退化纯内置）；④ `DirName` 必配守卫（`sibling`/`inside`）。按 pattern 类型天然分流：`Exact` 归 clean 策略、`DirName` 归 purge 策略（purge 亦处理 base 目录下的 `Exact`）。成功加载时 CLI 在扫描前提示条数。
 
 ## 选择与删除 (Selection & Deletion)
 
@@ -59,3 +59,13 @@ Clean 扫描流式上报 `Found` 时的**归属键**：每个清理项挂在它�
 扫描/清理不被强制中断：每次操作安装一个全新的取消标志，核心在遍历与测量循环中周期性查询它，发现置位即尽快收尾退出。取消**不改变返回类型**——被取消的扫描仍以「部分结果」正常返回（未测完的目录可能以零体积占位）；事件流一侧则在取消后丢弃残余事件。
 
 因此取消语义对消费方是**双通道不对称**的：只信事件流的消费方天然看不到被污染的部分结果；直接采信返回值的消费方必须先检查取消标志——被取消的返回值不得写入权威状态槽或授权后续删除，这是给引擎新增消费方时的固定审视点。旧操作持有自己那份标志，后续操作安装新标志不会「反取消」仍在收尾的旧操作。
+
+## 分发与信任 (Distribution & Trust)
+
+### 授权钉扎（Grant Pinning）
+macOS 的 TCC 为每条权限授权（如 Full Disk Access）连同申请方一起存储一个 `csreq` 签名要求 blob，授权在后续启动时须重新满足该要求才继续有效。要求的形状取决于签名方式，这决定了授权能否跨版本存活：**Developer ID 签名**记录 `certificate leaf[subject.OU]` 加 bundle identifier，与二进制内容无关，故更新后仍满足；**ad-hoc 签名**记录 `cdhash`，钉死在单个构建哈希上，而更新按定义就会改变内容，故授权必然失效。
+
+这条约束对本产品是结构性的而非体验性的：清理功能依赖 FDA，若 GUI 以 ad-hoc 签名分发，用户每次更新后都要重走系统设置授权流程（macOS 15 起右键打开的 Gatekeeper 覆盖方式已被移除）。Keychain 的「始终允许」有完全相同的失效模式。因此「未签名也能发，只是首次打开麻烦点」是错误推断——真正的代价按发布次数累计，且落在产品的核心功能上。Apple Silicon 上 ad-hoc 是强制地板（完全未签名的 arm64 二进制会被 SIGKILL），故可选项只有 ad-hoc 与 Developer ID 之别，不存在「不签名」。
+
+### 分发闸门（Distribution Gate）
+把一项需要外部成本（如 Apple Developer Program 年费）才能解锁的分发能力，绑定到一个**可判定的采用信号**上，而非绑定到意愿或时间。存在的理由是：无触发条件的「以后再说」在实践中等于永不执行，而过早支付则是在服务一个尚不存在的用户群。闸门须公开写明（README），使推迟成为一项可被外部检验的承诺而非隐性拖延；措辞受 `PRODUCT.md` 反例约束——陈述事实，不制造焦虑、不施加付费压力。

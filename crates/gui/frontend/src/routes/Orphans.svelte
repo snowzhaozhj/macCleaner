@@ -2,7 +2,7 @@
   /**
    * 「孤儿残留」路由（plan 028 / 反向卸载 GUI 入口）。**单阶段**：进入即全局扫描 `~/Library`
    * 找父 App 已不存在的孤儿残留 → 审查（**一律未勾选**）→ 勾选 → 移废纸篓 → 回执 + 一键撤销。
-   * 与「卸载」（正向：选一个已装 App 卸载它的残留）互补，镜像 CLI `mc orphans`。
+   * 与「卸载」（正向：选一个已装 App 卸载它的残留）互补，镜像 CLI `maccleaner orphans`。
    *
    * 扫描端同步非流式（KTD1，同 scan_uninstall）：核心一次性返回全量快照，无进度/取消。删除端
    * 复用 clean/purge 的 run_id 一键撤销信任链。残留一律 preselect=false 由核心保证（KTD2）——
@@ -251,7 +251,7 @@
         {items}
         scanning={false}
         onToggle={toggle}
-        cliCommand="mc orphans"
+        cliCommand="maccleaner orphans"
         cliNote="反向卸载：清理父 App 已不存在的孤儿残留"
       />
       <SkippedNoPermission {skipped} />

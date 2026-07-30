@@ -1,6 +1,6 @@
 <script lang="ts">
   /**
-   * 「卸载」路由（move 7 第二段 / plan 021）。**两阶段**应用卸载，镜像 CLI `mc uninstall`：
+   * 「卸载」路由（move 7 第二段 / plan 021）。**两阶段**应用卸载，镜像 CLI `maccleaner uninstall`：
    * 阶段一列已装应用（可搜索、体积降序），阶段二对选定应用解析 `~/Library` 残留、与 app
    * bundle 合成一份可审查 `ScanResult`，走与 Clean/Purge 一致的安全预选、证据、type-to-confirm、
    * 移废纸篓删除。因流程与 Clean/Purge（单阶段扫→删）不同，显式定义九态相位机——每状态漏
@@ -331,7 +331,7 @@
         items={reviewItems}
         scanning={false}
         onToggle={toggle}
-        cliCommand={`mc uninstall ${shellQuote(selectedApp?.name ?? "")}`}
+        cliCommand={`maccleaner uninstall ${shellQuote(selectedApp?.name ?? "")}`}
         cliNote="卸载该应用并清理其残留"
       />
       <SkippedNoPermission {skipped} />

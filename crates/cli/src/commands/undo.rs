@@ -1,4 +1,4 @@
-//! `mc undo` 子命令：把上一次 `clean`/`purge` 移入废纸篓的项确定性放回原处。
+//! `maccleaner undo` 子命令：把上一次 `clean`/`purge` 移入废纸篓的项确定性放回原处。
 //!
 //! 数据源是清理账本里的 `restorable` 映射（原始路径 → 废纸篓落点，见 `mc_core::history`）。
 //! 恢复动作与安全护栏在 `mc_core::restore`；本文件只负责"选哪条账本 + 渲染结果 + 无映射时降级"。

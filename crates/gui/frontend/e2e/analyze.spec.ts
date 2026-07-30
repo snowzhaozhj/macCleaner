@@ -743,7 +743,7 @@ test("CLI 随当前目录审查层显示；Finder 失败保留审查和标记", 
   await page.getByRole("checkbox", { name: target }).check();
   await page.getByRole("button", { name: `审查 ${target}` }).click();
   await expect(page.getByText("在命令行继续分析此目录")).toHaveCount(1);
-  await expect(page.getByText("mc analyze '/Users/tester'", { exact: true })).toBeVisible();
+  await expect(page.getByText("maccleaner analyze '/Users/tester'", { exact: true })).toBeVisible();
   await page.getByRole("button", { name: `在 Finder 中显示 ${target}` }).click();
   await expect(page.getByRole("alert").filter({ hasText: target })).toContainText("路径不存在");
   await expect(page.getByRole("checkbox", { name: target })).toBeChecked();

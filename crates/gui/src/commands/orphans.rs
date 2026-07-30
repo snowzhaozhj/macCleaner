@@ -1,5 +1,5 @@
 //! Orphans 命令：反向卸载——扫 `~/Library` 找父 App 已不存在的孤儿残留、移废纸篓删除。
-//! 与 `mc uninstall`（正向：选一个已装 App 卸载它的残留）互补；镜像 CLI `mc orphans`。
+//! 与 `maccleaner uninstall`（正向：选一个已装 App 卸载它的残留）互补；镜像 CLI `maccleaner orphans`。
 //!
 //! 扫描端走同步 `Engine::scan_orphans`（非流式、无取消），删除端复用 clean/purge 的
 //! 信任链：取项 `select_by_paths`、授权闸 `authorize_deletion`、回执 `CleanResponse` +

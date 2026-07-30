@@ -34,7 +34,7 @@ tags:
 
 PR #44 已将这个模式落到当前树：折叠分类行用分类名、体积占比、数量和体积支持快速判断（`crates/gui/frontend/src/lib/StreamingList.svelte:114`）；展开后则逐项显示完整路径、复制入口、体积、完整证据和 Finder 核对入口（`crates/gui/frontend/src/lib/StreamingList.svelte:127`）。这次实现是模式的一个实例，不是模式本身；可迁移的是“按问题换面孔”的分层方法。
 
-这个模式还有一个容易被忽略的边界：从 GUI 通往 CLI、Finder、日志或管理后台的出口，也属于信息架构的一部分，必须准确表达目标界面实际支持的范围。当前 CLI 的全局选项只有 dry-run、跳过确认、永久删除和 JSON 输出（`crates/cli/src/main.rs:9`），`Clean` 子命令本身没有规则筛选参数（`crates/cli/src/main.rs:26`）。因此，界面可以诚实展示真实存在的 `mc clean`，但不能为了让出口看起来更精确而虚构 `--only`。
+这个模式还有一个容易被忽略的边界：从 GUI 通往 CLI、Finder、日志或管理后台的出口，也属于信息架构的一部分，必须准确表达目标界面实际支持的范围。当前 CLI 的全局选项只有 dry-run、跳过确认、永久删除和 JSON 输出（`crates/cli/src/main.rs:9`），`Clean` 子命令本身没有规则筛选参数（`crates/cli/src/main.rs:26`）。因此，界面可以诚实展示真实存在的 `maccleaner clean`，但不能为了让出口看起来更精确而虚构 `--only`。
 
 ## Guidance
 
@@ -49,7 +49,7 @@ PR #44 已将这个模式落到当前树：折叠分类行用分类名、体积�
 跨界面出口遵循三条诚实原则：
 
 1. **能力真实。** 只展示目标界面当前确实接受的命令、参数或深链；目标能力不存在时，宁可不展示。
-2. **范围真实。** 出口无法精确映射当前项时，必须标明它作用于更宽范围，不能把“整体操作”包装成“当前项操作”。当前实现只呈现一次 `mc clean`，并明确标注“清理全部可安全释放项”（`crates/gui/frontend/src/lib/StreamingList.svelte:80`）。
+2. **范围真实。** 出口无法精确映射当前项时，必须标明它作用于更宽范围，不能把“整体操作”包装成“当前项操作”。当前实现只呈现一次 `maccleaner clean`，并明确标注“清理全部可安全释放项”（`crates/gui/frontend/src/lib/StreamingList.svelte:80`）。
 3. **失败真实。** 外部目标可能已消失或不可达，失败必须可见且不改变原操作状态。当前 Finder 出口通过 IPC 传递原始路径（`crates/gui/frontend/src/lib/ipc.ts:177`），后端在路径不存在或系统命令失败时返回错误（`crates/gui/src/commands/reveal.rs:15`），前端再将错误显示为提示而非静默吞掉（`crates/gui/frontend/src/lib/StreamingList.svelte:68`）。
 
 复制和跳转最好抽成很小的呈现原语，但不要让原语替业务语义做决定。当前复制按钮只负责写入传入文本并提供成功／失败的短暂反馈（`crates/gui/frontend/src/lib/CopyButton.svelte:18`）；命令是否真实、作用范围如何描述，仍由使用它的界面负责。
@@ -59,7 +59,7 @@ PR #44 已将这个模式落到当前树：折叠分类行用分类名、体积�
 - 折叠态验证无需展开即可看见决定所需信号，并检查视觉元素预算没有膨胀。
 - 展开态验证完整身份、完整证据、核对入口和复制入口；不能只断言元素存在，还应断言内容未被错误替换或缩窄。
 - 跨界面出口以目标系统的解析器或 API 契约为权威，增加对命令名、参数和作用范围文案的断言；不存在的参数应有负向守卫。
-- 外部跳转验证调用参数与当前项一致，并覆盖目标不存在、权限失败等降级路径。当前 E2E 已验证页面展示 `mc clean`、展开后出现完整路径，以及 Finder 调用携带该路径（`crates/gui/frontend/e2e/clean.spec.ts:164`）。
+- 外部跳转验证调用参数与当前项一致，并覆盖目标不存在、权限失败等降级路径。当前 E2E 已验证页面展示 `maccleaner clean`、展开后出现完整路径，以及 Finder 调用携带该路径（`crates/gui/frontend/e2e/clean.spec.ts:164`）。
 - 安全不变量单独保留回归测试。当前 Clean E2E 使用未选中的 Risky fixture，验证手动选择并输入确认口令后才提交（`crates/gui/frontend/e2e/clean.spec.ts:77`）；默认预选语义需要由独立契约测试保护，不能从该用例反推。
 
 ## Why This Matters
@@ -87,7 +87,7 @@ PR #44 已将这个模式落到当前树：折叠分类行用分类名、体积�
 
 **错误的密度切层。** 折叠层显示前三条路径，展开层显示全部路径；或折叠时截断 impact/recovery，展开时只解除截断，却没有完整身份、核对入口和恢复语义。两层都在回答“有哪些条目”，只是信息量不同，应重新定义第二层问题。
 
-**诚实的 CLI 出口。** 当 CLI 只支持整体 `Clean` 时，界面展示 `mc clean` 并说明它清理全部可安全释放项；当前命令入口和范围标签就是这样配对的（`crates/gui/frontend/src/lib/StreamingList.svelte:82`）。不要展示 `mc clean --only system-cache`，因为当前 `Clean` 变体不接受这样的字段（`crates/cli/src/main.rs:27`）。将来只有在 CLI 解析器、稳定标识和 GUI→CLI 映射都存在后，才能把精确命令标成等价出口。
+**诚实的 CLI 出口。** 当 CLI 只支持整体 `Clean` 时，界面展示 `maccleaner clean` 并说明它清理全部可安全释放项；当前命令入口和范围标签就是这样配对的（`crates/gui/frontend/src/lib/StreamingList.svelte:82`）。不要展示 `maccleaner clean --only system-cache`，因为当前 `Clean` 变体不接受这样的字段（`crates/cli/src/main.rs:27`）。将来只有在 CLI 解析器、稳定标识和 GUI→CLI 映射都存在后，才能把精确命令标成等价出口。
 
 **诚实的外部核对。** “在 Finder 中显示”应把当前项完整路径原样交给后端（`crates/gui/frontend/src/lib/StreamingList.svelte:148`），后端只执行定位并返回成败（`crates/gui/src/commands/reveal.rs:20`）。路径已经消失时，界面报告失败，不伪装成已打开，也不顺带改变选择或删除状态。
 

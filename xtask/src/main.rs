@@ -5,7 +5,7 @@
 //! ```
 //!
 //! `gen-rules` 把 `mc_core::rules::all_rules()` 投影成人类可读的 `RULES.md`
-//! （规则透明度页）。这是**纯数据投影**——不改安全模型、不新增 `mc` 子命令，
+//! （规则透明度页）。这是**纯数据投影**——不改安全模型、不新增 `maccleaner` 子命令，
 //! 只把编译进二进制的清理规则表导出成 Markdown，供审计与信任建设。
 //!
 //! CI 有一道「漂移门禁」：跑本命令后 `git diff --exit-code RULES.md`，
@@ -80,7 +80,7 @@ fn render(home: &Path) -> String {
     out.push_str("<!-- 本文件由 xtask 自动生成：`cargo run -p xtask -- gen-rules`。请勿手改；改规则请改 crates/core/src/*_rules.toml，再重跑生成。 -->\n\n");
     out.push_str("# 清理规则透明度\n\n");
     out.push_str(
-        "本页把编译进 `mc` 二进制的**全部清理规则**逐条列出——路径模式、安全等级、删除影响、\
+        "本页把编译进 `maccleaner` 二进制的**全部清理规则**逐条列出——路径模式、安全等级、删除影响、\
 恢复方式、项目根守卫、分类。目的是让任何人无需读代码即可审计「这个工具到底会动哪些文件、\
 为什么安全」。内容由源规则表机械投影而成，与二进制行为一一对应（CI 有漂移门禁保证同步）。\n\n",
     );
@@ -94,11 +94,11 @@ fn render(home: &Path) -> String {
     );
 
     out.push_str("## 系统缓存与日志（Clean）\n\n");
-    out.push_str("`mc clean` 使用的规则：按精确路径匹配系统缓存、日志、临时文件。\n\n");
+    out.push_str("`maccleaner clean` 使用的规则：按精确路径匹配系统缓存、日志、临时文件。\n\n");
     push_table(&mut out, &clean, home);
 
     out.push_str("\n## 开发产物（Purge）\n\n");
-    out.push_str("`mc purge <dir>` 使用的规则：按目录名剪枝匹配开发依赖与构建产物，命中需满足「项目根守卫」以消除误报。\n\n");
+    out.push_str("`maccleaner purge <dir>` 使用的规则：按目录名剪枝匹配开发依赖与构建产物，命中需满足「项目根守卫」以消除误报。\n\n");
     push_table(&mut out, &purge, home);
 
     out
@@ -114,13 +114,25 @@ fn push_table(out: &mut String, rules: &[CleanRule], home: &Path) {
             cell(&r.name),
             fmt_patterns(r, home),
             fmt_safety(r.safety),
-            if r.preselect { "是" } else { "否" },
+            if effective_preselect(r) { "是" } else { "否" },
             cell(&r.impact),
             cell(&r.recovery),
             fmt_markers(&r.root_markers),
             cell(&r.category),
         );
     }
+}
+
+/// 规则实际是否默认勾选——必须与 `ScanItem::new` 的运行时语义一致：
+/// `selected = safety != Risky && rule.preselect`。
+///
+/// **不能直接打印 `r.preselect`。** 三条 Risky 规则（Docker Desktop Data、
+/// Xcode Archives、Android AVD）的 TOML 都没写 `preselect`，而该字段
+/// `#[serde(default = "default_true")]`，于是原样打印会让透明度页宣称这三条
+/// 最不可恢复的规则「默认预选 = 是」——与本页自己的图例「Risky 默认不勾选」
+/// 直接矛盾。两道漂移门禁都放不过这种错：文件与生成器一致，错的是生成器。
+fn effective_preselect(r: &CleanRule) -> bool {
+    r.safety != SafetyLevel::Risky && r.preselect
 }
 
 fn fmt_safety(s: SafetyLevel) -> &'static str {
@@ -165,4 +177,53 @@ fn fmt_markers(markers: &[RootMarker]) -> String {
 /// 转义表格单元格：`|` 会破坏列，换行会破坏行——分别转义/替换为 `<br>`。
 fn cell(s: &str) -> String {
     s.replace('|', "\\|").replace('\n', "<br>")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effective_preselect;
+    use mc_core::models::SafetyLevel;
+    use mc_core::rules::all_rules;
+
+    /// 契约测试：透明度页的「默认预选」列必须与运行时预选语义一致。
+    ///
+    /// 这条存在的理由是一次真实缺陷：生成器原样打印 `r.preselect`，而三条 Risky
+    /// 规则的 TOML 未写该字段、serde 默认 true，于是 RULES.md 宣称 Docker 命名卷、
+    /// Xcode Archives、Android AVD「默认预选 = 是」，与同页图例直接矛盾——偏偏错在
+    /// 最不可恢复的三条上。两道 CI 漂移门禁都放行了：文件与生成器一致，错的是生成器。
+    /// 故门禁挡不住这类错，只有对着运行时语义的断言能挡。
+    #[test]
+    fn risky_rules_never_shown_as_preselected() {
+        let risky: Vec<_> = all_rules()
+            .into_iter()
+            .filter(|r| r.safety == SafetyLevel::Risky)
+            .collect();
+        assert!(
+            !risky.is_empty(),
+            "规则集里应存在 Risky 规则，否则本测试失去意义（规则表被改空？）"
+        );
+        for r in &risky {
+            assert!(
+                !effective_preselect(r),
+                "Risky 规则「{}」在透明度页被标为默认预选，但运行时 ScanItem::new \
+                 永不预选 Risky——页面在最危险的规则上撒谎",
+                r.name
+            );
+        }
+    }
+
+    /// 反向覆盖：非 Risky 且 `preselect = true` 的规则应显示为预选，
+    /// 避免上一条测试被「一律返回 false」这种偷懒实现满足。
+    #[test]
+    fn non_risky_preselected_rules_shown_as_preselected() {
+        let shown = all_rules()
+            .into_iter()
+            .filter(|r| r.safety != SafetyLevel::Risky && r.preselect)
+            .filter(effective_preselect)
+            .count();
+        assert!(
+            shown > 0,
+            "应有非 Risky 且预选的规则显示为「是」，否则 effective_preselect 可能被写成恒 false"
+        );
+    }
 }

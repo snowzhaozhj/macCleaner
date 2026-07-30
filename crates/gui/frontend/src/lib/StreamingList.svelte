@@ -13,7 +13,7 @@
    *  - **折叠层（分类行）**答普通用户「值不值删」——分类名 + 体积占比条 + count/size（≤4 元素）。
    *  - **展开层（审查面孔）**换一副面孔答开发者「它到底是什么」——完整路径可复制 +
    *    impact/recovery 全文 + 「在 Finder 中显示」；顶部给一行可复制的现存等价命令
-   *    `mc clean`（把 GUI 用户体面送回终端的出口）。逐项精确 `--only` 命令因 CLI 未支持而
+   *    `maccleaner clean`（把 GUI 用户体面送回终端的出口）。逐项精确 `--only` 命令因 CLI 未支持而
    *    诚实延后（不假造），见计划 018 路 B。
    */
   import { flip } from "svelte/animate";
@@ -28,7 +28,7 @@
     knownOrder = [],
     scanning,
     onToggle,
-    cliCommand = "mc clean",
+    cliCommand = "maccleaner clean",
     cliNote = "清理全部可安全释放项",
   }: {
     items: LiveItem[];
@@ -36,7 +36,7 @@
     scanning: boolean;
     /** 逐项勾选（仅 results 相位可用；扫描期列表不可交互）。 */
     onToggle?: (item: LiveItem) => void;
-    /** 命令行等价出口的命令文本（Clean 默认 `mc clean`；Purge 传 `mc purge <目录>`）。 */
+    /** 命令行等价出口的命令文本（Clean 默认 `maccleaner clean`；Purge 传 `maccleaner purge <目录>`）。 */
     cliCommand?: string;
     /** 命令行等价出口的诚实标注文案。 */
     cliNote?: string;
@@ -57,7 +57,7 @@
     return totalSize > 0 ? size / totalSize : 0;
   }
 
-  // 命令行等价出口（move 6 / 路 B）：命令文本由 props 注入（Clean=`mc clean`、Purge=`mc purge <目录>`）。
+  // 命令行等价出口（move 6 / 路 B）：命令文本由 props 注入（Clean=`maccleaner clean`、Purge=`maccleaner purge <目录>`）。
   // 逐项精确 `--only <slug>` 需 CLI 支持，未支持前不展示不精确/不存在的命令（诚实招牌）。
   // 展开态（results 第二层）：默认全折叠，用户点分类头展开审查逐项。
   let expanded = $state<Set<string>>(new Set());

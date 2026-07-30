@@ -130,7 +130,12 @@ pub fn run(cli: &Cli) -> Result<()> {
         }
     }
 
-    let refs: Vec<&ScanItem> = items_to_clean.iter().collect();
+    let refs = items_for_deletion(&items_to_clean, cli.yes);
+    if refs.is_empty() {
+        println!("\n没有默认预选的项可删除（残留项均需你显式勾选）。");
+        println!("去掉 --yes 进入交互模式，按需选择要删除的项。");
+        return Ok(());
+    }
     let mode = if cli.permanent { DeleteMode::Permanent } else { DeleteMode::Trash };
     let reporter = CliReporter;
     let report = Engine::clean(&refs, mode, &reporter)?;
@@ -140,4 +145,68 @@ pub fn run(cli: &Cli) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// 决定实际交给 `Engine::clean` 的项集合。抽成纯函数只为可测——`run()` 要读 stdin，
+/// 覆盖不到这段判定，而它正是下面那个 P1 的发生地。
+///
+/// `--yes` 只删**已预选项**，与 clean/purge/orphans 三面一致。
+///
+/// 此前这里把 `items_to_clean` 全量交给 `Engine::clean`，无视 `selected`：而
+/// `find_leftovers` 刻意把 Application Support / `WebKit` / `HTTPStorages` 等标为
+/// `Moderate + with_preselect(false)`（证据文案明写「可能含应用数据」），
+/// 于是 `uninstall Foo -y` 会删掉这些本不该默认删的项——正是 `--yes` 帮助文案
+/// 承诺不会删的东西。交互路径已由用户逐项看过证据文案并整体确认，故仍取全量。
+fn items_for_deletion(items: &[ScanItem], yes: bool) -> Vec<&ScanItem> {
+    if yes {
+        items.iter().filter(|i| i.selected).collect()
+    } else {
+        items.iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::items_for_deletion;
+    use mc_core::models::{SafetyLevel, ScanItem};
+    use std::path::PathBuf;
+
+    /// 构造与 `find_leftovers` 同形的样本：应用本体（Safe，默认预选）+ 一个显式
+    /// 关掉预选的残留项（`Moderate`，对应 Application Support / `WebKit` 这类）。
+    fn sample_items() -> Vec<ScanItem> {
+        vec![
+            ScanItem::new(PathBuf::from("/Applications/Foo.app"), 100, SafetyLevel::Safe, "Application".into()),
+            ScanItem::new(
+                PathBuf::from("/Users/x/Library/Application Support/Foo"),
+                50,
+                SafetyLevel::Moderate,
+                "Leftover".into(),
+            )
+            .with_preselect(false),
+        ]
+    }
+
+    /// P1 回归：`uninstall -y` 曾把未预选的残留项一起删掉。
+    #[test]
+    fn yes_deletes_only_preselected_items() {
+        let items = sample_items();
+        let refs = items_for_deletion(&items, true);
+        assert_eq!(refs.len(), 1, "--yes 应只留下已预选项，实际 {refs:?}");
+        assert_eq!(
+            refs[0].path,
+            PathBuf::from("/Applications/Foo.app"),
+            "留下的应是应用本体，而非可能含用户数据的残留项"
+        );
+    }
+
+    /// 交互路径不变：用户已逐项看过证据文案并整体确认，故仍取全量。
+    #[test]
+    fn interactive_path_keeps_all_items() {
+        let items = sample_items();
+        assert_eq!(
+            items_for_deletion(&items, false).len(),
+            items.len(),
+            "非 --yes 路径不应过滤——那会让用户确认过的残留项删不掉"
+        );
+    }
 }

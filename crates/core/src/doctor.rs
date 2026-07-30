@@ -1,4 +1,4 @@
-//! 只读权限诊断（issue #23 的 `mc doctor` 内核）。
+//! 只读权限诊断（issue #23 的 `maccleaner doctor` 内核）。
 //!
 //! 纯只读：对若干需要 Full Disk Access 的标准路径做 `read_dir` 探测，分类出
 //! 可读 / 缺授权 / 不存在 / 其它错误。**绝不修改任何系统状态**，只回报结论供

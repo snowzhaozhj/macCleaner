@@ -389,7 +389,7 @@ fn purge_try_match(
 pub struct Scanner;
 
 impl Scanner {
-    /// 使用 clean 规则扫描（用于 `mc clean` 命令）
+    /// 使用 clean 规则扫描（用于 `maccleaner clean` 命令）
     pub fn scan_clean(reporter: &dyn ProgressReporter) -> anyhow::Result<ScanResult> {
         // 内置 clean 规则 + 用户叠加规则。scan_with_rules 只处理 Exact 模式，用户规则里的
         // DirName 模式在此被自然忽略（属 purge 语义）。user_rules() 已优雅降级：文件不存在/
@@ -399,7 +399,7 @@ impl Scanner {
         Self::scan_with_rules(&rules, reporter)
     }
 
-    /// 使用 purge 规则扫描指定目录（用于 `mc purge` 命令）
+    /// 使用 purge 规则扫描指定目录（用于 `maccleaner purge` 命令）
     pub fn scan_purge(
         base_path: &Path,
         reporter: &dyn ProgressReporter,

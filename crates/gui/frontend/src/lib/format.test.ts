@@ -6,7 +6,7 @@ import { describe, it, expect } from "vitest";
 import { analyzeCommand, shellQuote, formatBytes, dirSegments } from "./format";
 
 function parseWithZsh(command: string, env: NodeJS.ProcessEnv = process.env): string[] {
-  const script = `mc() {
+  const script = `maccleaner() {
     printf '%s\\0' "$#"
     printf '%s\\0' "$@"
   }
@@ -49,7 +49,7 @@ describe("analyzeCommand", () => {
   });
 });
 
-// Purge 的「命令行等价」按此形态拼接（Purge.svelte 的 `mc purge ${shellQuote(target)}`）；
+// Purge 的「命令行等价」按此形态拼接（Purge.svelte 的 `maccleaner purge ${shellQuote(target)}`）；
 // 含空格/元字符的目标目录必须仍作为单一参数到达 CLI（评审 R4：不给用户必然失败的命令）。
 describe("shellQuote（Purge 命令行等价拼接形态）", () => {
   it.each([
@@ -57,7 +57,7 @@ describe("shellQuote（Purge 命令行等价拼接形态）", () => {
     ["单引号", "/Users/test/a'b"],
     ["命令替换", "/Users/test/$(echo injected)"],
   ])("zsh 解析%s路径后仍是原始的单一参数", (_label, path) => {
-    expect(parseWithZsh(`mc purge ${shellQuote(path)}`)).toEqual(["2", "purge", path]);
+    expect(parseWithZsh(`maccleaner purge ${shellQuote(path)}`)).toEqual(["2", "purge", path]);
   });
 });
 

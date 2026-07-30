@@ -22,7 +22,7 @@ impl Cleaner {
                 path: item.path.clone(),
             });
 
-            // Trash 模式下捕获废纸篓落点（供 `mc undo` 确定性放回）；永久删除恒 None。
+            // Trash 模式下捕获废纸篓落点（供 `maccleaner undo` 确定性放回）；永久删除恒 None。
             let result = match mode {
                 DeleteMode::Trash => Self::move_to_trash(&item.path),
                 DeleteMode::Permanent => Self::permanent_delete(&item.path).map(|()| None),
@@ -140,7 +140,7 @@ fn read_trash_names(trash: &Path) -> Option<HashSet<OsString>> {
 /// - 以 `"{stem} "` 开头（macOS 碰撞重命名如 `foo.log` → `foo 2.log`、`node_modules` → `node_modules 2`）。
 ///
 /// 匹配到 0 个或 >1 个都返回 `None`：并发进程（如 Finder）可能同一瞬间往废纸篓丢无关新条目，
-/// 词干匹配把这类噪声排除；仍歧义时宁可不猜（`mc undo` 会对无落点项降级到 Finder 放回）。
+/// 词干匹配把这类噪声排除；仍歧义时宁可不猜（`maccleaner undo` 会对无落点项降级到 Finder 放回）。
 fn pick_new_trash_entry(
     trash: &Path,
     before: &HashSet<OsString>,

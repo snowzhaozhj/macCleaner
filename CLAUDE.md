@@ -2,45 +2,48 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-macCleaner（二进制名 `mc`）是一个快速、安全、零遥测的 Mac 清理工具：CLI + TUI 共享同一核心引擎。产品定位与目标用户见 `STRATEGY.md`，领域词汇见 `CONCEPTS.md`（改动安全模型、命令语义、标记/删除相关代码前务必先读）。
+macCleaner（二进制名 `maccleaner`）是一个快速、安全、零遥测的 Mac 清理工具：CLI + TUI + GUI 共享同一核心引擎。产品定位与目标用户见 `STRATEGY.md`，领域词汇见 `CONCEPTS.md`（改动安全模型、命令语义、标记/删除相关代码前务必先读）。
 
 ## 常用命令
 
 ```bash
-cargo build                          # 构建整个 workspace
-cargo build --release                # 发布构建（LTO + strip，见根 Cargo.toml profile）
-cargo run -p mc                      # 运行 TUI（无子命令即进入交互界面）
-cargo run -p mc -- clean             # 运行某个 CLI 子命令
-cargo run -p mc -- purge ~/code
-cargo run -p mc -- analyze ~ --threshold 100
-cargo run -p mc -- clean --dry-run   # 预览不删除（别名 --preview）
+cargo build                                  # 构建整个 workspace
+cargo build --release                        # 发布构建（LTO + strip，见根 Cargo.toml profile）
+cargo run -p maccleaner                      # 运行 TUI（无子命令即进入交互界面）
+cargo run -p maccleaner -- clean             # 运行某个 CLI 子命令
+cargo run -p maccleaner -- purge ~/code
+cargo run -p maccleaner -- analyze ~ --threshold 100
+cargo run -p maccleaner -- clean --dry-run   # 预览不删除（别名 --preview）
 
-cargo test                           # 全部单测
-cargo test -p mc-core                # 单个 crate
-cargo test -p mc-core rules::        # 单个模块
-cargo test scan_clean_streamed       # 单个测试（按名字子串）
+cargo test                                   # 全部单测
+cargo test -p mc-core                        # 单个 crate
+cargo test -p mc-core rules::                # 单个模块
+cargo test scan_clean_streamed               # 单个测试（按名字子串）
 
-cargo clippy --all-targets           # lint（pedantic 全开，见下）
+cargo clippy --all-targets                   # lint（pedantic 全开，见下）
 cargo clippy --fix --allow-dirty --allow-staged
-cargo bench -p mc-core               # criterion 基准（scan_purge_bench）
+cargo bench -p mc-core                       # criterion 基准（scan_purge_bench）
 ```
 
-CLI 全局参数（`crates/cli/src/main.rs`）：`--dry-run`、`-y/--yes`（跳过确认，删除**已预选项**即非 Risky；help/注释里的「仅 safe」措辞不准）、`--permanent`（永久删除而非移废纸篓）、`--json`。
+CLI 全局参数（`crates/cli/src/main.rs`）：`--dry-run`、`-y/--yes`（跳过确认，删除**已预选项**即非 Risky 且规则允许预选；help 文案与该语义由 `yes_help_matches_preselect_semantics` 契约测试钉住）、`--permanent`（永久删除而非移废纸篓）、`--json`。
 
 ## 架构
 
-三个 crate 的 workspace，UI 层（CLI/TUI）共享 `mc-core` 引擎：
+四个 crate 的 workspace（外加 `xtask` 自动化任务），三个 UI 层（CLI/TUI/GUI）共享 `mc-core` 引擎：
 
 - **`crates/core`（`mc-core`）** — 无 UI 依赖的扫描/清理引擎。
-- **`crates/cli`（`mc`）** — clap 子命令 + 二进制入口；无子命令时委托给 `mc_tui::run()`。
+- **`crates/cli`（`maccleaner`）** — clap 子命令 + 二进制入口；无子命令时委托给 `mc_tui::run()`。
 - **`crates/tui`（`mc-tui`，lib 名 `mc_tui`）** — ratatui 交互界面。
+- **`crates/gui`（`mc-gui`，lib 名 `mc_gui_lib`）** — Tauri 2 + Svelte 5 桌面界面；前端在 `crates/gui/frontend`。
+- **`xtask`** — 仓库自动化；目前只有 `gen-rules`（把规则表投影成 `RULES.md`）。
 
 ### 核心数据流：Engine + ProgressReporter
 
-所有 UI 都经 `engine::Engine`（`scan_clean` / `scan_purge` / `scan_uninstall` / `clean` / `dry_run`）这一薄 facade 调用核心。引擎与 UI 通过 **`progress::ProgressReporter` trait 解耦**：核心只 `on_event(ProgressEvent)` 并查询 `is_cancelled()`，不知道对端是 CLI 进度条还是 TUI。
+所有 UI 都经 `engine::Engine`（`scan_clean` / `scan_purge` / `scan_uninstall` / `clean` / `dry_run`）这一薄 facade 调用核心。引擎与 UI 通过 **`progress::ProgressReporter` trait 解耦**：核心只 `on_event(ProgressEvent)` 并查询 `is_cancelled()`，不知道对端是哪个界面。
 
 - CLI：命令内实现 reporter（indicatif 进度条）。
 - TUI：`reporter::TuiReporter` 把事件通过 `crossbeam-channel` 送回主线程。扫描/清理跑在 `thread::spawn` 后台线程（用 `catch_unwind` 包裹，保证 panic 也回发 `Error` 事件解卡），主事件循环 `select` 合并键盘/进度/analyze/sort 四路 channel。
+- GUI：`crates/gui/src/reporter.rs` 的 `TauriReporter` 与 `TuiReporter` 同构，事件经 Tauri event sink 送到前端。
 - **取消是协作式**：`TuiReporter` 在 `cancelled` 置位后直接丢弃事件，避免残留事件在返回菜单/下次扫描时污染 `scan_result`（`reporter.rs` 有专门测试）。
 
 磁盘分析（Analyze）**不走** `ProgressReporter`，而是独立的 `AnalyzeEvent` channel + `IncrementalTreeBuilder` 增量建树，因为它是流式导航视图而非规则匹配清理。

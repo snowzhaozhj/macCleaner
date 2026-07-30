@@ -210,15 +210,15 @@ fn user_rules_from_str(toml_str: &str, source: &str) -> Vec<CleanRule> {
         .collect()
 }
 
-/// 加载用户本地叠加规则 `~/.config/mc/rules.toml`（不存在则返回空）。读文件失败/门禁不过均
+/// 加载用户本地叠加规则 `~/.config/maccleaner/rules.toml`（不存在则返回空）。读文件失败/门禁不过均
 /// 优雅降级为空。真正的解析+门禁逻辑在 `user_rules_from_str`（可脱离真实 home 单测）。
 pub fn user_rules() -> Vec<CleanRule> {
-    let path = home().join(".config/mc/rules.toml");
+    let path = home().join(".config/maccleaner/rules.toml");
     if !path.exists() {
         return Vec::new();
     }
     match std::fs::read_to_string(&path) {
-        Ok(s) => user_rules_from_str(&s, "~/.config/mc/rules.toml"),
+        Ok(s) => user_rules_from_str(&s, "~/.config/maccleaner/rules.toml"),
         Err(e) => {
             log::error!("读取用户规则 {} 失败，已跳过: {e}", path.display());
             Vec::new()
@@ -340,7 +340,7 @@ pub struct Attribution {
 
 /// 用给定规则集为路径归因（供渲染层/批量入口复用已解析的规则，避免逐节点重复解析 TOML）。
 /// 归因只信内置规则：调用方应传 [`builtin_rules`]，绝不能传入用户叠加规则——否则用户在
-/// `~/.config/mc/rules.toml` 声明的路径会被显示为「可清理归类」，突破信任边界（见
+/// `~/.config/maccleaner/rules.toml` 声明的路径会被显示为「可清理归类」，突破信任边界（见
 /// [`deletion_evidence_for_path`] 的同一约束）。
 pub fn attribution_for_path_in_rules(
     path: &std::path::Path,
@@ -863,7 +863,7 @@ mod tests {
     fn all_rules_prefixes_builtin() {
         // `all_rules()` = clean + purge + user（用户规则 append 在末尾）。为环境非依赖，
         // 只验证「内置全集是 all_rules() 的前缀」：前 N 条与内置全集逐条同名。测试机若真有
-        // `~/.config/mc/rules.toml`，也只会在末尾多出用户规则，本断言仍成立。
+        // `~/.config/maccleaner/rules.toml`，也只会在末尾多出用户规则，本断言仍成立。
         let clean = clean_rules();
         let purge = purge_rules();
         let builtin_len = clean.len() + purge.len();

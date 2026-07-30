@@ -1,5 +1,5 @@
 # 基础 CI：构建、测试、lint，外加「RULES.md 漂移门禁」。
-# 用 macOS runner——mc 是 Mac 工具，规则里含 macOS 专属路径，且部分逻辑
+# 用 macOS runner——maccleaner 是 Mac 工具，规则里含 macOS 专属路径，且部分逻辑
 # （setiopolicy_np、废纸篓）仅在 macOS 下有意义。
 name: CI
 
@@ -45,3 +45,46 @@ jobs:
         run: |
           cargo run -p xtask -- gen-rules
           git diff --exit-code RULES.md
+
+  # GUI 前端门禁。此前 CI 只跑 Rust，前端的 85 个 vitest 与 svelte-check 全靠本地
+  # 自觉——TS 类型错、Svelte 模板错、断言退化都能一路合进 main。
+  #
+  # 不含 e2e：Playwright 需要真实 vite server，在受限环境里自启 webServer 会超时
+  # （已实测），要么改成手动起 server + PW_NO_WEBSERVER=1，要么接受 flaky。
+  # 这条边界写在此处以免下次有人以为「忘了加」。
+  frontend:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: crates/gui/frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      # 版本对齐本地实际使用的 pnpm 11（lockfileVersion 9.0）。写死大版本而非
+      # latest：pnpm 跨大版本改过 lockfile 格式，浮动会让 --frozen-lockfile
+      # 在某次 runner 更新后突然报锁不一致。
+      - name: 安装 pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: 安装 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: crates/gui/frontend/pnpm-lock.yaml
+
+      # frozen-lockfile：lockfile 与 package.json 不一致就失败，而非静默改锁。
+      - name: 安装依赖
+        run: pnpm install --frozen-lockfile
+
+      - name: 类型检查（svelte-check）
+        run: pnpm check
+
+      - name: 单测（vitest）
+        run: pnpm test
+
+      # 构建纳入门禁：check 过而 build 崩是真实存在的组合（如 vite 插件配置错）。
+      - name: 构建
+        run: pnpm build

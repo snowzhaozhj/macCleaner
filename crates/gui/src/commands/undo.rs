@@ -3,8 +3,8 @@
 //! 数据源是清理账本里的 `restorable` 映射（原始路径 → 废纸篓落点，见 `mc_core::history`）；
 //! 恢复动作与安全护栏全在 `mc_core::restore`，本文件只负责"按回执 `run_id` 选条目 + 无落点降级"。
 //!
-//! **按 `run_id` 精确命中，而非全局最近**：账本是 CLI 与 GUI 共享的单一文件（`~/.local/state/mc/
-//! history.jsonl`）。若取"全局最近含落点条目"，用户在 GUI 清理后、点撤销前于终端跑一次 `mc clean`
+//! **按 `run_id` 精确命中，而非全局最近**：账本是 CLI 与 GUI 共享的单一文件（`~/.local/state/maccleaner/
+//! history.jsonl`）。若取"全局最近含落点条目"，用户在 GUI 清理后、点撤销前于终端跑一次 `maccleaner clean`
 //! 就会让撤销劫持到那条 CLI 记录、放回无关文件。故 undo 收回执自身的 `run_id`，只撤销"这张回执那次"。
 //!
 //! 降级：`run_id` 未命中 / 命中条目无 `restorable`（落点未捕获）→ 返回空 `RestoreReport`，
