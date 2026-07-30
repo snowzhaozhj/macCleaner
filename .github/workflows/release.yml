@@ -26,18 +26,21 @@ jobs:
       - name: 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable
 
+      # 全程 --locked：发版必须构建 Cargo.lock 里钉住的那套依赖。缺了它，
+      # 某个依赖发新语义化兼容版就能让「同一 tag 二次构建」产出不同二进制，
+      # 本 job 末尾那份 build provenance attestation 也就失去了可复现的意义。
       - name: 测试
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       # 与 ci.yml 同源的漂移门禁。这里再跑一次不是冗余：tag 可能指向未过 PR 的
       # 提交，这道校验防止 tag 打在 RULES.md 与规则源不一致的状态上。
       - name: RULES.md 漂移门禁
         run: |
-          cargo run -p xtask -- gen-rules
+          cargo run -p xtask --locked -- gen-rules
           git diff --exit-code RULES.md
 
       - name: 构建 release 二进制
-        run: cargo build --release -p maccleaner
+        run: cargo build --release --locked -p maccleaner
 
       # tag 与二进制版本一致性：只用 GITHUB_REF_NAME 拼文件名的话，推 v0.2.0
       # 却忘改 Cargo.toml 会产出名为 v0.2.0、`--version` 仍报旧版的二进制。

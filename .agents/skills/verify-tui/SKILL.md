@@ -10,7 +10,7 @@ Run the TUI app in tmux, simulate user interaction, capture pane output, and ver
 
 1. Build release: `cargo build --release`. Stop on failure.
 2. Kill stale session: `tmux kill-session -t verify-tui 2>/dev/null`
-3. Launch: `tmux new-session -d -s verify-tui -x 120 -y 35 "./target/release/mc"`
+3. Launch: `tmux new-session -d -s verify-tui -x 120 -y 35 "./target/release/maccleaner"`
 4. Wait 2s for startup.
 5. Run scenarios (see below). Default to `all` if no argument given.
 6. Cleanup: `tmux kill-session -t verify-tui`
