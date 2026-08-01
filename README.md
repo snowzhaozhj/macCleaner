@@ -10,6 +10,8 @@
 - **零遥测**——不采集、不上报，运行时不发起任何网络请求。安全边界成文见 [SECURITY.md](SECURITY.md)。
 - **轻**——CLI 二进制约 3.4 MB，GUI 约 7 MB。
 
+![macCleaner 图形界面的清理视图：顶部显示可安全释放 20.5 GiB 与各分类占比条，下方按系统缓存 15.5 GiB、浏览器缓存 5.00 GiB 分组，底部主按钮为「移入废纸篓 · 释放 20.5 GiB」](docs/images/gui-clean.png)
+
 ## 安装
 
 ```bash
@@ -62,6 +64,18 @@ maccleaner clean --dry-run
 ## 图形界面
 
 GUI 已经可用——Tauri 2 + Svelte 5，约 7 MB，同一套引擎与安全语义（三通道安全等级编码、Risky 需 type-to-confirm、默认移废纸篓）。
+
+折叠态答「值不值删」，展开后换一副面孔答「它到底是什么」——完整路径、影响与恢复方式全文，以及等价的命令行出口：
+
+![清理视图展开系统缓存分类后的审查态：三项逐条列出完整路径 /Users/tester/Library/Caches、/Users/tester/Library/Logs、/tmp，各带「安全」档标记、影响说明与恢复方式，右侧有复制路径和在 Finder 中显示按钮](docs/images/gui-clean-expanded.png)
+
+分析视图逐层下钻磁盘占用，大文件清单跨层列出超过 100 MiB 的项，并标出它命中了哪条规则：
+
+![分析视图：主目录占用 186 GiB，按 Library、code、Downloads、Movies 分层列出，下方大文件清单列出 Xcode_16.4.xip 7.90 GiB、screen-recording 4.30 GiB、Docker.raw 3.80 GiB，其中 Docker.raw 标记为 Docker 类别的危险项](docs/images/gui-analyze-large-files.png)
+
+开发清理按项目根守卫扫描开发产物，只认旁边确有 `Cargo.toml`/`package.json` 的 `target`/`node_modules`：
+
+![开发清理视图：目标目录 /Users/tester/code，可安全释放 17.7 GiB，按 Rust 12.8 GiB、Node.js 4.10 GiB、CocoaPods 780 MiB 分组，顶部显示等价命令 maccleaner purge '/Users/tester/code'](docs/images/gui-purge.png)
 
 **但本版暂不提供预构建的 .app / .dmg**，原因值得说清楚：
 
