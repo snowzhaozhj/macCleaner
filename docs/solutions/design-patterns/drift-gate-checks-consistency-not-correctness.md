@@ -92,4 +92,5 @@ fn risky_rules_never_shown_as_preselected() {
 ## 相关
 
 - [[analyze-unknown-path-deletion-fail-closed]] —— 同一病根的另一面：同一事实在两处各自推断必然漂移。
+- [[assertion-and-artifact-decoupled-green-lies]] —— 同族的另一种解耦：那边是断言 DOM 而交付像素，这边是验文件一致而不验生成器正确。两者都会绿着骗人。
 - `docs/plans/2026-07-30-029-feat-v010-release-distribution-plan.md` KTD-2 —— 由本轮催生的「语义用契约测试钉住，不只改文案」决定。
