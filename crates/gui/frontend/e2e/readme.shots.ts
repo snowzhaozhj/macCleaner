@@ -45,6 +45,9 @@ const SHOTS = [
   "gui-purge",
 ] as const;
 
+// 模块加载时刻，即任何截图落盘之前。收尾对账用它区分「本轮产物」与「上一轮的陈旧图」。
+const RUN_STARTED = Date.now();
+
 // 视口 = Tauri 声明的默认窗口尺寸（crates/gui/tauri.conf.json: width 960 / height 680）。
 // 曾写 1280×800 并注为「Tauri 窗口默认尺寸量级」——那是错的，实测配置是 960×680。
 // 这不只是数字问题：门面图应当代表用户**首次打开时真正看到的窗口**，在更宽的视口下
@@ -241,9 +244,13 @@ test("shot: analyze 树导航与大文件清单", async ({ page }) => {
   await page.getByRole("button", { name: /大文件/ }).click();
   // 归因是**第二个异步跳**：清单先渲染（路径 title 立即可见），随后 attribute_nodes 返回才把
   // 「未识别」换成命中的规则分类（LargeFiles.svelte:100-101）。等路径 title 只证明第一跳到了，
-  // 此时截图会得到三行全「未识别」——而 README 的 alt 文案恰恰承诺了 Docker.raw 被标为危险项。
+  // 而 README 的 alt 文案恰恰承诺了 Docker.raw 被标为危险项。
   // 故判据必须是归因标签自身：AttributionTag 命中时才渲染这个 title（AttributionTag.svelte:26）。
-  await page.getByTitle(/归属清理分类：Docker/).waitFor();
+  //
+  // 用 toBeInViewport 而非 toBeVisible：大文件区块在 Shell 的 overflow-y:auto 列表区底部，
+  // visible 是渲染树属性、screenshot 拍的是视口，两者在滚动容器里解耦——960×680 余量很小，
+  // 上方内容一长高，这一行就会静默滚出画面而判据仍成立（评审指出）。
+  await expect(page.getByTitle(/归属清理分类：Docker/)).toBeInViewport();
   await shoot(page, "gui-analyze-large-files");
 });
 
@@ -289,6 +296,12 @@ test("shot: purge 开发产物", async ({ page }) => {
   await page.goto("/");
   await page.getByRole("button", { name: "开发清理" }).click();
   await page.getByRole("button", { name: "选择目录" }).click();
+  // 必须等目录选择的异步结果落地再点扫描：onMount 已把 target 预填为 userHome
+  // （Purge.svelte:308），而「开始扫描」的门槛只是 `disabled={!target}`（:395）——
+  // 即预填值就足以让按钮可点。若在 dialog 的 await 回来前点下去，扫的是主目录而非
+  // 这里选中的 workspace，图上的目标路径与等价命令就都是错的。
+  // 判据取 idle 态目标横条逐字渲染的路径（:340），与相位正交。
+  await expect(page.getByText(workspace, { exact: true })).toBeVisible();
   await page.getByRole("button", { name: "开始扫描" }).click();
 
   // 同 clean：等到 results 相位稳定再截，避免拍到 scanning 骨架。
@@ -297,14 +310,20 @@ test("shot: purge 开发产物", async ({ page }) => {
   await shoot(page, "gui-purge");
 });
 
-// 收尾对账：产物集合 ↔ SHOTS 清单 ↔ README 引用，三者必须完全一致。
+// 收尾对账：产物集合 ↔ SHOTS 清单 ↔ README 引用，三者必须完全一致，且必须是**本轮**产物。
 //
 // 拦的是一个两侧都不报错的缺口：改一个截图名字会同时留下孤儿 PNG 和 README 里的 404 图片，
 // 而 `pnpm shots` 照样绿（跨模型对抗评审指出）。本轮就真实发生过一次——曾多出一张
 // gui-analyze.png 无人引用，靠人工比对才发现。
 //
-// 这条用例必须在其余用例**之后**跑，故 `pnpm shots` 的 `--workers=1` 是语义必需而非调优：
-// 并行下它可能在截图落盘前就开始对账。Playwright 按声明顺序执行同文件用例，单 worker 即串行。
+// mtime 那道断言不是多余的：只比对文件名集合的话，图存在但**陈旧**（截图用例挂了、
+// 或压根没重新生成）依然全绿——名字集合恒真。实测「删掉一张图」会被名字集合拦住，
+// 但「图还在只是没更新」拦不住，故补上时间维度（评审指出）。
+//
+// 顺序契约写在文件内的 serial 模式里，而不是只靠 `pnpm shots` 传 `--workers=1`：
+// 后者是调用方的事，直接 `npx playwright test` 就绕过了，而 config 里是 fullyParallel: true。
+test.describe.configure({ mode: "serial" });
+
 test("产物与 README 引用对账", async () => {
   const fs = await import("node:fs/promises");
   const path = await import("node:path");
@@ -313,6 +332,14 @@ test("产物与 README 引用对账", async () => {
   expect(onDisk, "docs/images 下的 PNG 与 SHOTS 清单不一致（有孤儿或缺失产物）").toEqual(
     SHOTS.map((n) => `${n}.png`).sort(),
   );
+
+  for (const name of SHOTS) {
+    const { mtimeMs } = await fs.stat(`${OUT}/${name}.png`);
+    expect(
+      mtimeMs,
+      `${name}.png 不是本轮生成的——截图用例可能失败或被跳过，README 里是陈旧的图`,
+    ).toBeGreaterThanOrEqual(RUN_STARTED);
+  }
 
   const readme = await fs.readFile(path.resolve(OUT, "../../README.md"), "utf8");
   for (const name of SHOTS) {
