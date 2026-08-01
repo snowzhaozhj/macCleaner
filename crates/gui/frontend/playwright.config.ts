@@ -5,7 +5,9 @@ import { defineConfig, devices } from "@playwright/test";
 export default defineConfig({
   testDir: "./e2e",
   // 只认 *.spec.ts 为 Playwright 用例；contract.test.ts 归 vitest（见 vite.config test.include）。
-  testMatch: /.*\.spec\.ts$/,
+  // PW_SHOTS=1 时改跑 *.shots.ts（README 门面截图生成器，`pnpm shots`）——截图脚本随界面演进
+  // 而失效属正常，不该让 `pnpm e2e` 变红，故两者用文件名后缀彻底分开。
+  testMatch: process.env.PW_SHOTS ? /.*\.shots\.ts$/ : /.*\.spec\.ts$/,
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 1 : 0,

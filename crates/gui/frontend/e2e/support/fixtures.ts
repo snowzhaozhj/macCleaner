@@ -303,4 +303,6 @@ export function defaultHandlers(): Handlers {
 }
 
 export { FAKE_HOME };
-export type { HandlerSpec };
+// ScanItem 供各 spec 标注夹具工厂的返回类型（orphans.spec.ts 的 orphanItems() 即用它）。
+// 曾漏掉这行：e2e/ 当时不在 tsconfig include 里，故 pnpm check 看不到这处坏导入。
+export type { HandlerSpec, ScanItem };
