@@ -9,7 +9,7 @@ import {
   cleanResponse,
   restoreReport,
   FAKE_HOME,
-  type HandlerSpec,
+  type Handlers,
 } from "./support/fixtures";
 
 // move 7 第一段 Purge E2E（plan 020 / AE1–AE7）。主干：选目录→扫描→聚合→删除信任链；
@@ -30,7 +30,7 @@ function devItems() {
   ];
 }
 
-function purgeScanHandlers(items = devItems()): Record<string, HandlerSpec> {
+function purgeScanHandlers(items = devItems()): Handlers {
   return {
     ...defaultHandlers(),
     scan_purge: { events: scanStream(items), result: scanResult(items) },

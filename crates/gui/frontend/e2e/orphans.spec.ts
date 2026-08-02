@@ -9,7 +9,7 @@ import {
   restoreReport,
   FAKE_HOME,
   type ScanItem,
-  type HandlerSpec,
+  type Handlers,
 } from "./support/fixtures";
 
 // 孤儿残留（反向卸载）E2E（plan 028 / R1–R7）。主干：进入即扫→审查（一律未勾选 R2）→
@@ -39,7 +39,7 @@ function orphanItems(): ScanItem[] {
   ];
 }
 
-function orphanScanHandlers(items = orphanItems()): Record<string, HandlerSpec> {
+function orphanScanHandlers(items = orphanItems()): Handlers {
   return {
     ...defaultHandlers(),
     // 同步查询：无事件流，仅 result（区别于 scan_clean/scan_purge 的流式）。

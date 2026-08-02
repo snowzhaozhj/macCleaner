@@ -75,6 +75,9 @@
   // 当前可见层的只读归因缓存（path → 归因）。进层时按可见节点一次性批量查询，逐层复用，
   // 不逐节点发 IPC；纯认知辅助，不参与标记/预选/删除授权（R5）。
   let attributionByPath = $state<Map<string, NodeAttribution>>(new Map());
+  // 归因请求代次。声明在此而非 effect 旁：`startAnalyze` 要在新轮次开始时递增它作废
+  // 上一轮挂起的响应，而 `let` 有 TDZ——声明晚于使用点会在运行时抛错。
+  let attributionRequestToken = 0;
   let expanded = $state<Set<string>>(new Set()); // 仅当前导航层；证据缓存由 keyed 行组件独占
   let initializedReviews = $state<Set<string>>(new Set()); // 首次展开后才挂载，折叠时保留证据缓存
   let fileCount = $state(0);
@@ -260,6 +263,21 @@
     pendingBatches = [];
   }
 
+  /** 立即并入已排队的批次（不等 rAF）。返回是否真的并入了内容。 */
+  function flushPendingNow(id: number): boolean {
+    if (id !== runId || !live) return false;
+    if (pendingBatches.length === 0) return false;
+    const batches = pendingBatches;
+    pendingBatches = [];
+    if (rafId !== 0) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    for (const batch of batches) live.integrateBatch(batch);
+    treeVersion += 1;
+    return true;
+  }
+
   function commitPending(id: number) {
     rafId = 0;
     const batches = pendingBatches;
@@ -296,6 +314,11 @@
     error = null;
     reconcileWarning = null;
     skipped = [];
+    // 归因缓存按轮次失效：行在 analyzing 期即渲染，而归因 effect 只在 ready 相位取数，
+    // 若不在这里清空，上一轮的分类标签会贴在本轮同名路径的行上（评审 #6）。同时递增
+    // token，使上一轮挂起的 attribute_nodes 响应回来后不再写入本轮缓存。
+    attributionByPath = new Map();
+    attributionRequestToken += 1;
     setPhase("analyzing");
     try {
       const root = await userHome();
@@ -323,6 +346,9 @@
         } else if ("Progress" in e) {
           fileCount = e.Progress.file_count;
           totalSize = e.Progress.total_size;
+          // 先并入已排队批次再对账：后端在发 Progress 前已 flush 当前批，事件按 channel
+          // 顺序到达，故此刻两边覆盖同一批 entry，可以做严格恒等比较（评审 #1）。
+          flushPendingNow(id);
           reconcile(building, e.Progress.file_count, e.Progress.total_size);
         } else if ("SkippedNoPermission" in e) {
           handleSkipped(building, e.SkippedNoPermission.path);
@@ -330,15 +356,22 @@
       });
 
       if (id !== runId) return; // 已被新一轮取代
-      stopPendingCommits();
-      live = null;
 
       if (!outcome.completed || !outcome.tree) {
         // 取消：半截树留着可浏览，但删除禁用（权威槽无本轮树）。这里判的是**返回形状**，
         // 不是错误文案——文案匹配会在任何措辞改动后把取消误判为错误（KTD11）。
+        //
+        // 先把已送达但还没跨帧提交的批次并进来再收尾：那些 entry 后端确实交付过，直接
+        // 丢弃会让 partial 树比实际扫描进度更残缺，连带抹掉用户在这些行上的标记（评审 #4）。
+        flushPendingNow(id);
+        stopPendingCommits();
+        live = null;
         setPhase("partial");
         return;
       }
+      // 自然完成：权威树即将整体替换增量树，未提交批次无保留价值。
+      stopPendingCommits();
+      live = null;
       adoptAuthoritativeTree(outcome.tree);
       setPhase("ready");
     } catch (err) {
@@ -380,9 +413,10 @@
    */
   function reconcile(building: LiveTree, backendFiles: number, backendSize: number) {
     if (reconcileWarning) return; // 已报过，不重复刷
-    // 前端可能还有未提交的批（rAF 未跑），此时前端值偏小是正常的，只在前端**超过**
-    // 后端时才是真异常（多插或重复累加）。
-    if (building.files > backendFiles || building.root.size > backendSize) {
+    // 严格恒等，双向都查：后端在发 Progress 前 flush 了当前批，调用方也已并入排队批次，
+    // 故此刻两边覆盖同一批 entry。只查「前端超过后端」会让**丢批**（前端偏小）永久静默，
+    // 而那正是批量推送最需要被发现的失效模式（评审 #1 / R15：不设容差）。
+    if (building.files !== backendFiles || building.root.size !== backendSize) {
       reconcileWarning =
         `实时树与后端统计不一致（本地 ${building.files} 个文件/${formatBytes(building.root.size)}，` +
         `后端 ${backendFiles} 个文件/${formatBytes(backendSize)}）：将以扫描完成后的权威结果为准。`;
@@ -662,9 +696,9 @@
   });
 
   // 当前层归因：ready 态下按可见节点批量查询一次，逐层复用（进层/回溯/剪树后 sortedChildren
-  // 变化即重取）。requestToken 防陈旧异步写入——层切换后旧 Promise 完成也不得污染新层缓存。
+  // 变化即重取）。requestToken 防陈旧异步写入——层切换后旧 Promise 完成也不得污染新层缓存
+  // （声明见文件顶部：`startAnalyze` 也要递增它作废跨轮次的挂起响应）。
   // 失败静默降级为空 Map（全部显示「未识别」）：归因只是认知辅助，绝不阻断浏览或删除。
-  let attributionRequestToken = 0;
   $effect(() => {
     if (phase !== "ready") return;
     const paths = sortedChildren.map((n) => n.path);

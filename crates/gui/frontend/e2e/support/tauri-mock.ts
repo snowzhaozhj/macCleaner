@@ -17,9 +17,65 @@
  *   模拟真实 scan_clean/analyze 在取消时抛错（Clean/Analyze 组件 catch 后回到 results/ready）。
  */
 import type { Page } from "@playwright/test";
+import type {
+  AnalyzeEvent,
+  AnalyzeOutcome,
+  AppInfo,
+  CleanReport,
+  CleanResponse,
+  FdaStatus,
+  LargeFileReport,
+  NodeAttribution,
+  PathSafety,
+  ProgressEvent,
+  RestoreReport,
+  ScanResult,
+} from "../../src/lib/ipc";
+
+/**
+ * 已封装 Tauri 命令的返回类型。命令集合仍由 `contract.test.ts` 从 Rust 注册表与 `ipc.ts`
+ * 交叉校验；这里仅约束 e2e 夹具的返回形状，避免命令返回类型变化后 `result: unknown`
+ * 让所有旧夹具继续通过类型检查。
+ */
+type CommandResultMap = {
+  scan_clean: ScanResult;
+  clean: CleanResponse;
+  cancel_scan: void | null;
+  scan_purge: ScanResult;
+  purge: CleanResponse;
+  scan_uninstall: AppInfo[];
+  resolve_leftovers: ScanResult;
+  uninstall: CleanReport;
+  analyze: AnalyzeOutcome;
+  cancel_analyze: boolean;
+  classify_marked: PathSafety[];
+  attribute_nodes: NodeAttribution[];
+  large_files: LargeFileReport;
+  delete_marked: CleanReport;
+  scan_orphans: ScanResult;
+  clean_orphans: CleanResponse;
+  check_fda: FdaStatus;
+  open_fda_settings: void | null;
+  open_trash: void | null;
+  undo: RestoreReport;
+  reveal_in_finder: void | null;
+  "plugin:dialog|open": string | null;
+  "plugin:path|resolve_directory": string;
+};
+
+type CommandEventMap = {
+  scan_clean: ProgressEvent;
+  clean: ProgressEvent;
+  scan_purge: ProgressEvent;
+  purge: ProgressEvent;
+  uninstall: ProgressEvent;
+  analyze: AnalyzeEvent;
+  delete_marked: ProgressEvent;
+  clean_orphans: ProgressEvent;
+};
 
 /** 一条命令的 mock 行为（纯数据，可序列化注入）。 */
-export type HandlerSpec = {
+export type HandlerSpec<Result = unknown, Event = unknown> = {
   /**
    * 依次经 Channel.onmessage 回放的事件流（ProgressEvent / AnalyzeEvent 形状）。
    *
@@ -27,9 +83,9 @@ export type HandlerSpec = {
    * 没有门时全部事件在 invoke 返回前同步投完，故「中间态」不存在——测 analyzing 期可导航
    * 必须能停在中途。
    */
-  events?: unknown[];
+  events?: Event[];
   /** invoke resolve 的最终值（如 ScanResult / CleanReport / AnalyzeOutcome / FdaStatus）。 */
-  result?: unknown;
+  result?: Result;
   /** 置位则 invoke reject（Error(message)），模拟命令层失败（区别于流内的 Error 事件）。 */
   error?: string;
   /** 置位则 invoke 返回悬挂 Promise，直到 cancel_scan 到来才 reject（取消测试用）。 */
@@ -43,18 +99,30 @@ export type HandlerSpec = {
    * 同一命令逐次调用的确定性行为；耗尽后明确 reject，避免意外调用复用最后结果。
    * sequence 子项不能再嵌套 sequence。
    */
-  sequence?: Omit<HandlerSpec, "sequence">[];
+  sequence?: Omit<HandlerSpec<Result, Event>, "sequence">[];
 };
 
 /** 事件门标记：放在 `events` 序列中，投递到此即暂停。 */
 export type EventGate = { __gate: string };
+
+type KnownCommand = keyof CommandResultMap;
+type EventFor<Command extends KnownCommand> = Command extends keyof CommandEventMap
+  ? CommandEventMap[Command] | EventGate
+  : EventGate;
+
+type HandlerFor<Command extends KnownCommand> = HandlerSpec<
+  CommandResultMap[Command],
+  EventFor<Command>
+>;
 
 /** 构造一个事件门。 */
 export function gate(id: string): EventGate {
   return { __gate: id };
 }
 
-export type Handlers = Record<string, HandlerSpec>;
+export type Handlers = {
+  [Command in KnownCommand]?: HandlerFor<Command>;
+};
 
 /** 一条被记录的 invoke 调用（Channel 参数已脱敏）。 */
 export type RecordedCall = { cmd: string; args: Record<string, unknown> };
@@ -113,7 +181,7 @@ export async function installTauriMock(page: Page, handlers: Handlers): Promise<
         }
         mock.calls.push({ cmd, args: recorded });
 
-        const handler = mock.handlers[cmd];
+        const handler = mock.handlers[cmd as KnownCommand];
         if (!handler) throw new Error(`Unmocked command: ${cmd}`);
         const invocation = mock.invocationCounts[cmd] ?? 0;
         mock.invocationCounts[cmd] = invocation + 1;
@@ -191,6 +259,50 @@ export async function releaseDeferred(page: Page, id: string): Promise<void> {
     if (slot.error) slot.reject(new Error(slot.error));
     else slot.resolve(slot.result);
   }, id);
+}
+
+/**
+ * 在**同一个微任务批次内**先放行事件门、紧接着释放 deferred。
+ *
+ * 为什么需要它：`releaseGate` 与 `releaseDeferred` 是两次 `page.evaluate` 往返，其间浏览器
+ * 已经跑过若干帧，rAF 提交必然完成。于是「取消时是否保留未跨帧提交的批次」这条护栏
+ * 无法被压迫——撤销实现后测试依旧绿（本仓亲历的假绿）。本函数把两个动作放进一次 evaluate，
+ * 事件投递与 promise resolve 之间不给 rAF 任何机会，才真正复现那个窗口。
+ */
+export async function releaseGateThenDeferred(
+  page: Page,
+  gateId: string,
+  deferredId: string,
+): Promise<void> {
+  await page.evaluate(
+    ({ gateId: g, deferredId: d }) => {
+      const w = window as unknown as { __TAURI_MOCK__?: TauriMockState };
+      const mock = w.__TAURI_MOCK__;
+      if (!mock) throw new Error("Tauri mock is not installed");
+      const gateSlot = mock.gates[g];
+      if (!gateSlot) throw new Error(`Event gate is not waiting: ${g}`);
+      delete mock.gates[g];
+      const queue = gateSlot.remaining.slice();
+      while (queue.length > 0) {
+        const evt = queue.shift();
+        const nextGate =
+          evt && typeof evt === "object" && "__gate" in (evt as object)
+            ? String((evt as { __gate: unknown }).__gate)
+            : null;
+        if (nextGate !== null) {
+          mock.gates[nextGate] = { remaining: queue.slice(), onmessage: gateSlot.onmessage };
+          break;
+        }
+        gateSlot.onmessage(evt);
+      }
+      const deferredSlot = mock.deferred[d];
+      if (!deferredSlot) throw new Error(`Deferred mock is not waiting: ${d}`);
+      delete mock.deferred[d];
+      if (deferredSlot.error) deferredSlot.reject(new Error(deferredSlot.error));
+      else deferredSlot.resolve(deferredSlot.result);
+    },
+    { gateId, deferredId },
+  );
 }
 
 /**

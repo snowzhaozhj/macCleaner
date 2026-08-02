@@ -7,7 +7,7 @@ import {
   scanResult,
   cleanStream,
   cleanReport,
-  type HandlerSpec,
+  type Handlers,
 } from "./support/fixtures";
 import type { AppInfo, ScanItem } from "../src/lib/ipc";
 
@@ -54,7 +54,7 @@ function leftoversFor(app: AppInfo, opts: { safeLeftover?: number; userData?: nu
   return items;
 }
 
-function uninstallHandlers(apps: AppInfo[]): Record<string, HandlerSpec> {
+function uninstallHandlers(apps: AppInfo[]): Handlers {
   return { ...defaultHandlers(), scan_uninstall: { result: apps } };
 }
 

@@ -6,7 +6,7 @@ import {
   scanResult,
   scanItem,
   cleanStream,
-  cleanReport,
+  cleanResponse,
   appInfo,
   dirNode,
   analyzeStream,
@@ -76,7 +76,7 @@ test("R2/R3 Clean：有选中时『移入废纸篓』命令执行 → 面板关�
   await installTauriMock(page, {
     ...defaultHandlers(),
     scan_clean: { events: scanStream(items), result: scanResult(items) },
-    clean: { events: cleanStream(paths, 8 * MB), result: cleanReport(paths, 4 * MB) },
+    clean: { events: cleanStream(paths, 8 * MB), result: cleanResponse(paths, 4 * MB) },
   });
   await page.goto("/");
   await expect(page.getByRole("button", { name: /移入废纸篓/ })).toBeVisible();
@@ -193,7 +193,7 @@ test("R2 相位守卫（Clean cleaning）：清理进行中面板不暴露『移
     ...defaultHandlers(),
     scan_clean: { events: scanStream(items), result: scanResult(items) },
     // clean 悬挂不 resolve → 停在 cleaning 相位。
-    clean: { events: cleanStream(paths, 5 * MB), result: cleanReport(paths, 5 * MB), pending: true },
+    clean: { events: cleanStream(paths, 5 * MB), result: cleanResponse(paths, 5 * MB), pending: true },
   });
   await page.goto("/");
   await page.getByRole("button", { name: /移入废纸篓/ }).click(); // → cleaning
@@ -228,7 +228,7 @@ test("R3 安全契约（Clean 含 Risky）：面板『移入废纸篓』命令 �
   await installTauriMock(page, {
     ...defaultHandlers(),
     scan_clean: { events: scanStream(items), result: scanResult(items) },
-    clean: { events: cleanStream([safe.path, risky.path], 14 * MB), result: cleanReport([safe.path, risky.path], 7 * MB) },
+    clean: { events: cleanStream([safe.path, risky.path], 14 * MB), result: cleanResponse([safe.path, risky.path], 7 * MB) },
   });
   await page.goto("/");
 

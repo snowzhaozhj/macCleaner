@@ -7,7 +7,10 @@ import {
   lastCall,
   releaseDeferred,
   releaseGate,
+  releaseGateThenDeferred,
+  type EventGate,
 } from "./support/tauri-mock";
+import type { AnalyzeEvent } from "../src/lib/ipc";
 import {
   defaultHandlers,
   analyzeStream,
@@ -946,20 +949,20 @@ test("归因只读：标注出现不改变勾选、不预选、不触发删除�
 // （行在 ready 也可见）。「它能不能绿着骗我」是每条断言前要问的那句。
 
 /** 停在中途的事件流：先推两批 entry + 一个确定计数的 Progress，然后停在门 `mid`。 */
-function liveStream() {
+function liveStream(): (AnalyzeEvent | EventGate)[] {
   return [
     entryBatch([
       analyzeEntry("/Users/tester/Movies", 0, false),
       analyzeEntry("/Users/tester/Movies/x.mov", 300 * MB),
       analyzeEntry("/Users/tester/big.zip", 200 * MB),
     ]),
-    { Progress: { file_count: 1234, total_size: 500 * MB } },
+    { Progress: { file_count: 2, total_size: 500 * MB } },
     gate("mid"),
     entryBatch([
       analyzeEntry("/Users/tester/Documents", 0, false),
       analyzeEntry("/Users/tester/Documents/late.bin", 700 * MB),
     ]),
-    { Progress: { file_count: 5678, total_size: 1200 * MB } },
+    { Progress: { file_count: 3, total_size: 1200 * MB } },
     "Finished",
   ];
 }
@@ -981,8 +984,12 @@ async function gotoAnalyzeLive(
   await page.goto("/");
   await page.getByRole("button", { name: "分析" }).click();
   await page.getByRole("button", { name: "分析主目录" }).click();
-  // 正向判据：底部进度行的这个确定计数只在 analyzing 相位渲染。
-  await expect(page.getByText(/分析中 · 1234 个文件/)).toBeVisible();
+  // 正向判据：「分析中 · 」这个前缀只在 analyzing 相位渲染（partial 是「已取消 · 结果
+  // 不完整」，ready 是「已标记 …」，见 Analyze.svelte 的 actions 分支）。判据强度来自
+  // 前缀互斥，不是计数大小——故计数须与 entry 之和自洽，否则会触发恒等对账告警。
+  await expect(page.getByText(/分析中 · 2 个文件/)).toBeVisible();
+  // 对账无告警：夹具的 Progress 与已交付 entry 恒等，护栏不该误报（R15 的反向判据）。
+  await expect(page.getByRole("status")).toHaveCount(0);
 }
 
 test("analyzing 期：已发现的层实时渲染，可下钻并回溯", async ({ page }) => {
@@ -996,7 +1003,7 @@ test("analyzing 期：已发现的层实时渲染，可下钻并回溯", async (
   await page.getByRole("button", { name: "进入 Movies" }).click();
   await expect(page.getByRole("checkbox", { name: "/Users/tester/Movies/x.mov" })).toBeVisible();
   // 仍在 analyzing（进度行的计数未变），证明下钻没有等到分析结束。
-  await expect(page.getByText(/分析中 · 1234 个文件/)).toBeVisible();
+  await expect(page.getByText(/分析中 · 2 个文件/)).toBeVisible();
 
   // 面包屑回溯：没有它，下钻就是单向门。
   await page.getByRole("button", { name: "tester", exact: true }).click();
@@ -1012,10 +1019,10 @@ test("analyzing 期进入尚无子项的目录显示「正在填充」，不说�
     analyze: {
       events: [
         entryBatch([analyzeEntry(documents, 0, false)]),
-        { Progress: { file_count: 1234, total_size: 0 } },
+        { Progress: { file_count: 0, total_size: 0 } },
         gate("children"),
         entryBatch([analyzeEntry(`${documents}/late.bin`, 700 * MB)]),
-        { Progress: { file_count: 5678, total_size: 700 * MB } },
+        { Progress: { file_count: 1, total_size: 700 * MB } },
         "Finished",
       ],
       deferred: "run1",
@@ -1025,7 +1032,7 @@ test("analyzing 期进入尚无子项的目录显示「正在填充」，不说�
   await page.goto("/");
   await page.getByRole("button", { name: "分析" }).click();
   await page.getByRole("button", { name: "分析主目录" }).click();
-  await expect(page.getByText(/分析中 · 1234 个文件/)).toBeVisible();
+  await expect(page.getByText(/分析中 · 0 个文件/)).toBeVisible();
 
   // 下钻进去：此刻该层还没有任何子项。
   await page.getByRole("button", { name: "进入 Documents" }).click();
@@ -1061,10 +1068,10 @@ test("analyzing 期标记后体积继续增长，确认框显示增长后的大�
           analyzeEntry(documents, 0, false),
           analyzeEntry(`${documents}/a.bin`, 100 * MB),
         ]),
-        { Progress: { file_count: 1234, total_size: 100 * MB } },
+        { Progress: { file_count: 1, total_size: 100 * MB } },
         gate("grow"),
         entryBatch([analyzeEntry(`${documents}/b.bin`, 900 * MB)]),
-        { Progress: { file_count: 5678, total_size: 1000 * MB } },
+        { Progress: { file_count: 2, total_size: 1000 * MB } },
         "Finished",
       ],
       deferred: "run1",
@@ -1074,7 +1081,7 @@ test("analyzing 期标记后体积继续增长，确认框显示增长后的大�
   await page.goto("/");
   await page.getByRole("button", { name: "分析" }).click();
   await page.getByRole("button", { name: "分析主目录" }).click();
-  await expect(page.getByText(/分析中 · 1234 个文件/)).toBeVisible();
+  await expect(page.getByText(/分析中 · 1 个文件/)).toBeVisible();
 
   // 标记 Documents（此刻 100MB）。
   await page.getByRole("checkbox", { name: documents }).check();
@@ -1100,10 +1107,10 @@ test("跳过项被上报后从树摘除并撤销其标记", async ({ page }) => 
           analyzeEntry(mail, 0, false),
           analyzeEntry(`${mail}/partial.mbox`, 320 * MB),
         ]),
-        { Progress: { file_count: 1234, total_size: 320 * MB } },
+        { Progress: { file_count: 1, total_size: 320 * MB } },
         gate("skip"),
         { SkippedNoPermission: { path: mail } },
-        { Progress: { file_count: 5678, total_size: 0 } },
+        { Progress: { file_count: 0, total_size: 0 } },
         "Finished",
       ],
       deferred: "run1",
@@ -1113,7 +1120,7 @@ test("跳过项被上报后从树摘除并撤销其标记", async ({ page }) => 
   await page.goto("/");
   await page.getByRole("button", { name: "分析" }).click();
   await page.getByRole("button", { name: "分析主目录" }).click();
-  await expect(page.getByText(/分析中 · 1234 个文件/)).toBeVisible();
+  await expect(page.getByText(/分析中 · 1 个文件/)).toBeVisible();
 
   // Mail 在 Library 层之下：先下钻（顶层显示的是 Library）。
   await page.getByRole("button", { name: "进入 Library" }).click();
@@ -1138,7 +1145,7 @@ test("取消后进 partial：半截树可浏览，标记项仍无法删除", asy
         entryBatch([
           analyzeEntry("/Users/tester/big.zip", 200 * MB),
         ]),
-        { Progress: { file_count: 1234, total_size: 200 * MB } },
+        { Progress: { file_count: 1, total_size: 200 * MB } },
       ],
       deferred: "run1",
       // 取消：completed=false、无树。前端据**形状**判定，不匹配文案。
@@ -1148,7 +1155,7 @@ test("取消后进 partial：半截树可浏览，标记项仍无法删除", asy
   await page.goto("/");
   await page.getByRole("button", { name: "分析" }).click();
   await page.getByRole("button", { name: "分析主目录" }).click();
-  await expect(page.getByText(/分析中 · 1234 个文件/)).toBeVisible();
+  await expect(page.getByText(/分析中 · 1 个文件/)).toBeVisible();
 
   // 标记一项后取消。
   await page.getByRole("checkbox", { name: "/Users/tester/big.zip" }).check();
@@ -1214,7 +1221,7 @@ test("finalize 用权威树替换增量树，且不把导航重置到根", async
           analyzeEntry("/Users/tester/Movies", 0, false),
           analyzeEntry("/Users/tester/Movies/x.mov", 300 * MB),
         ]),
-        { Progress: { file_count: 1234, total_size: 300 * MB } },
+        { Progress: { file_count: 1, total_size: 300 * MB } },
         gate("done"),
         "Finished",
       ],
@@ -1225,7 +1232,7 @@ test("finalize 用权威树替换增量树，且不把导航重置到根", async
   await page.goto("/");
   await page.getByRole("button", { name: "分析" }).click();
   await page.getByRole("button", { name: "分析主目录" }).click();
-  await expect(page.getByText(/分析中 · 1234 个文件/)).toBeVisible();
+  await expect(page.getByText(/分析中 · 1 个文件/)).toBeVisible();
 
   // 先下钻到 Movies 层。
   await page.getByRole("button", { name: "进入 Movies" }).click();
@@ -1264,7 +1271,7 @@ test("上一轮的迟到 entry 批不进入本轮的树", async ({ page }) => {
         {
           events: [
             entryBatch([analyzeEntry("/Users/tester/round2.bin", 222 * MB)]),
-            { Progress: { file_count: 4321, total_size: 222 * MB } },
+            { Progress: { file_count: 1, total_size: 222 * MB } },
           ],
           deferred: "run2",
           result: analyzeCompleted(sampleTree()),
@@ -1282,7 +1289,7 @@ test("上一轮的迟到 entry 批不进入本轮的树", async ({ page }) => {
   await releaseDeferred(page, "run1");
   await expect(page.getByText(/已取消 · 结果不完整/)).toBeVisible();
   await page.getByRole("button", { name: "重新分析" }).click();
-  await expect(page.getByText(/分析中 · 4321 个文件/)).toBeVisible();
+  await expect(page.getByText(/分析中 · 1 个文件/)).toBeVisible();
   await expect(page.getByRole("checkbox", { name: "/Users/tester/round2.bin" })).toBeVisible();
 
   // 向第一轮的 channel（invocation 0）推一条迟到批次。此刻 live 非 null，故拦住它的
@@ -1302,4 +1309,119 @@ test("事件门在门名不存在时抛错，不静默通过", async ({ page }) 
   // 护栏自身的测试：releaseGate 静默 no-op 会让测试靠时序侥幸通过。
   await gotoAnalyzeLive(page);
   await expect(releaseGate(page, "nonexistent")).rejects.toThrow(/Event gate is not waiting/);
+});
+
+test("丢批时对账告警出现，且以恒等而非容差判定", async ({ page }) => {
+  // R15/KTD4：Progress 是在线对账探针，判据是恒等。原实现只查「前端超过后端」，
+  // 于是**丢批**（前端偏小）永久静默——而那正是批量推送最需要被发现的失效模式（评审 #1）。
+  // 后端已改为发 Progress 前先 flush 当前批，故两边覆盖同一批 entry，可严格相等比较。
+  await installTauriMock(page, {
+    ...defaultHandlers(),
+    analyze: {
+      // 后端声称 2 个文件 300 MiB，却只交付 1 个 100 MiB 的 entry：模拟一整批丢失。
+      events: [
+        entryBatch([analyzeEntry("/Users/tester/a.bin", 100 * MB)]),
+        { Progress: { file_count: 2, total_size: 300 * MB } },
+      ],
+      deferred: "hold",
+      result: analyzeCompleted(sampleTree()),
+    },
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "分析" }).click();
+  await page.getByRole("button", { name: "分析主目录" }).click();
+  await expect(page.getByText(/分析中 · 2 个文件/)).toBeVisible();
+
+  // 告警须指出双方数字，让用户知道以完成后的权威结果为准（不阻断浏览）。
+  const warn = page.getByRole("status");
+  await expect(warn).toContainText("实时树与后端统计不一致");
+  await expect(warn).toContainText("本地 1 个文件");
+  await expect(warn).toContainText("后端 2 个文件");
+  // 告警不是错误：浏览继续可用，已交付的那一行仍在。
+  await expect(page.getByRole("checkbox", { name: "/Users/tester/a.bin" })).toBeVisible();
+});
+
+test("取消时已送达但未跨帧提交的批次仍并入 partial 树", async ({ page }) => {
+  // 评审 #4：取消分支原先无条件 stopPendingCommits()，把已经送达、只是还没等到下一帧的
+  // 批次直接丢掉——partial 树因此比实际扫描进度更残缺，用户在这些行上的标记一并消失。
+  //
+  // 构造：entry 批与取消 resolve 落在同一轮，且不给页面额外交互机会去跑掉那一帧。
+  await installTauriMock(page, {
+    ...defaultHandlers(),
+    analyze: {
+      events: [
+        entryBatch([analyzeEntry("/Users/tester/first.bin", 100 * MB)]),
+        { Progress: { file_count: 1, total_size: 100 * MB } },
+        gate("tail"),
+        entryBatch([analyzeEntry("/Users/tester/tail.bin", 400 * MB)]),
+      ],
+      deferred: "run1",
+      result: analyzeCancelled(),
+    },
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "分析" }).click();
+  await page.getByRole("button", { name: "分析主目录" }).click();
+  await expect(page.getByText(/分析中 · 1 个文件/)).toBeVisible();
+
+  // 放行尾批并在**同一批微任务内**结束分析：两者分成两次 evaluate 会让 rAF 抢先提交，
+  // 那样撤销实现后测试依旧绿（本仓亲历的假绿），护栏就没被压迫到。
+  await releaseGateThenDeferred(page, "tail", "run1");
+  await expect(page.getByText(/已取消 · 结果不完整/)).toBeVisible();
+
+  // 两行都必须在 partial 树里——尾批不得因为「还没到下一帧」被丢弃。
+  await expect(page.getByRole("checkbox", { name: "/Users/tester/first.bin" })).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: "/Users/tester/tail.bin" })).toBeVisible();
+});
+
+test("上一轮的归因标签不贴在本轮 analyzing 期的行上", async ({ page }) => {
+  // 本轮引入的可见缺陷（评审 #6）：归因 effect 只在 ready 取数，但行现在 analyzing 期就渲染，
+  // 而 startAnalyze 原先不清 attributionByPath——第二轮建树期同名路径会顶着上一轮的分类标签。
+  //
+  // 判据纪律：必须先断言第二轮**确有行**再断言标签，否则「层是空的」也会让「看不到系统缓存」
+  // 成立——最初写这条时正是踩了那个恒绿陷阱（行数为 0 而测试通过）。
+  const caches = "/Users/tester/Caches";
+  const tree = dirNode(FAKE_HOME, "tester", 300 * MB, {
+    children: [dirNode(caches, "Caches", 300 * MB)],
+  });
+  await installTauriMock(page, {
+    ...defaultHandlers(),
+    analyze: {
+      sequence: [
+        {
+          events: [
+            entryBatch([analyzeEntry(caches, 0, false)]),
+            { Progress: { file_count: 0, total_size: 0 } },
+            "Finished",
+          ],
+          result: analyzeCompleted(tree),
+        },
+        {
+          events: [
+            entryBatch([analyzeEntry(caches, 0, false)]),
+            { Progress: { file_count: 0, total_size: 0 } },
+          ],
+          deferred: "run2",
+          result: analyzeCompleted(tree),
+        },
+      ],
+    },
+    attribute_nodes: {
+      result: nodeAttributions([caches], {
+        [caches]: { category: "系统缓存", safety: "Safe" },
+      }),
+    },
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "分析" }).click();
+  await page.getByRole("button", { name: "分析主目录" }).click();
+  // 第一轮 ready：归因确实拿到并渲染（先证明标签会出现，否则第二轮的缺席不说明问题）。
+  await expect(page.getByText("系统缓存")).toBeVisible();
+
+  await page.getByRole("button", { name: "重新分析" }).click();
+  await expect(page.getByText(/分析中 · 0 个文件/)).toBeVisible();
+  // 行确实在（压迫护栏的前置条件），但标签必须已回落为中性「未识别」。
+  await expect(page.getByRole("checkbox", { name: caches })).toBeVisible();
+  await expect(page.getByText("系统缓存")).toHaveCount(0);
+  await expect(page.locator(".attribution")).toHaveText("未识别");
 });

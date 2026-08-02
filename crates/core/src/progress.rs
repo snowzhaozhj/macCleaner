@@ -145,6 +145,46 @@ mod tests {
         }
     }
 
+    /// `EntryBatch` 是 GUI 实际使用的推送形状，前端按 `{ EntryBatch: { entries: [...] } }`
+    /// 解构（`ipc.ts` 的 `AnalyzeEvent`）。这里断言**字段内容与嵌套形状**，而非仅「能反序列化」：
+    /// 上面那条循环只验证 round-trip 不报错，字段改名或批载荷被摊平都能照样通过。
+    #[test]
+    fn analyze_event_entry_batch_round_trip_preserves_shape_and_order() {
+        let evt = AnalyzeEvent::EntryBatch {
+            entries: vec![
+                AnalyzeEntry {
+                    name: "Movies".into(),
+                    path: PathBuf::from("/Users/x/Movies"),
+                    size: 0,
+                    is_file: false,
+                },
+                AnalyzeEntry {
+                    name: "x.mov".into(),
+                    path: PathBuf::from("/Users/x/Movies/x.mov"),
+                    size: 300 << 20,
+                    is_file: true,
+                },
+            ],
+        };
+        let json = serde_json::to_string(&evt).unwrap();
+        // 形状锚点：外部标签 + entries 数组 + 每项四字段（前端逐字依赖这些键名）。
+        assert!(json.contains("\"EntryBatch\""), "外部标签须为 EntryBatch: {json}");
+        assert!(json.contains("\"entries\""), "批载荷键须为 entries: {json}");
+        assert!(json.contains("\"is_file\""), "字段须是 snake_case is_file: {json}");
+
+        let back: AnalyzeEvent = serde_json::from_str(&json).unwrap();
+        let AnalyzeEvent::EntryBatch { entries } = back else {
+            panic!("round-trip 变体错误");
+        };
+        // 批内顺序即发现顺序，消费方的暂存回填依赖它保持稳定。
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "Movies");
+        assert!(!entries[0].is_file);
+        assert_eq!(entries[1].path, PathBuf::from("/Users/x/Movies/x.mov"));
+        assert_eq!(entries[1].size, 300 << 20);
+        assert!(entries[1].is_file);
+    }
+
     /// `AnalyzeEvent::SkippedNoPermission` 是分析视图 FDA UX 的结构化信号（#23 分析入口对齐），
     /// 序列化字段须稳定——前端 ipc 类型依赖 `{ SkippedNoPermission: { path } }` 形状。
     #[test]

@@ -148,8 +148,10 @@ export class LiveTree {
   }
 
   private isUnderSkipped(path: string): boolean {
-    for (const skippedPath of this.skipped) {
-      if (path === skippedPath || path.startsWith(`${skippedPath}/`)) return true;
+    let current: string | null = path;
+    while (current !== null) {
+      if (this.skipped.has(current)) return true;
+      current = parentOf(current);
     }
     return false;
   }

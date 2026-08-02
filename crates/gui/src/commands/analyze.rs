@@ -333,8 +333,14 @@ pub async fn analyze(
                     let _ = on_event.send(AnalyzeEvent::EntryBatch { entries });
                 }
                 if is_file && file_count.is_multiple_of(PROGRESS_EVERY) {
-                    // Progress 同时充当前后端树的在线对账探针：total_size 取后端权威树的
-                    // 当前根 size，前端增量树须与之恒等（KTD4）。
+                    // Progress 是前后端树的在线对账探针，判据是恒等而非容差（KTD4）。故必须
+                    // **先 flush 当前批再发 Progress**：批阈值（512）与 Progress 粒度（500）
+                    // 不同倍，若不先交出已聚合的 entry，Progress 携带的后端计数天然领先前端
+                    // 一个未发出的批——前端便永远无法与它相等，恒等判据退化成「前端总是偏小」，
+                    // 真正的丢批也就无从分辨（评审 #1）。
+                    if let Some(entries) = batcher.take() {
+                        let _ = on_event.send(AnalyzeEvent::EntryBatch { entries });
+                    }
                     let _ = on_event.send(AnalyzeEvent::Progress {
                         file_count,
                         total_size: tree.size,
@@ -497,6 +503,36 @@ mod tests {
         }
         // 10000 / 512 = 19.53 → 19 满批 + 1 尾批
         assert_eq!(emits, 20, "10000 条经 512 阈值应恰好 20 次 emit，而非 10000 次");
+    }
+
+    /// `Progress` 是恒等对账探针，故发它之前必须先交出已聚合的批（评审 #1）。
+    ///
+    /// 这条测试钉住的是**两个阈值不同倍**这个事实：批阈值 512、Progress 粒度 500，
+    /// 若不先 flush，Progress 携带的后端计数天然领先前端一个未发出的批，前端永远无法
+    /// 与它相等——恒等判据就退化成「前端总是偏小」，真正的丢批也无从分辨。
+    #[test]
+    fn progress_granularity_and_batch_threshold_are_not_multiples() {
+        assert_ne!(
+            ENTRY_BATCH_SIZE as u64 % PROGRESS_EVERY,
+            0,
+            "两个阈值若成整数倍，本测试的前提消失；此时须重新推导 flush 时机"
+        );
+        // 复现那一刻：已累积 500 条（未达 512），此时若发 Progress 而不 flush，
+        // 前端手里是 0 条、后端已计 500 条。
+        let mut b = EntryBatcher::new(ENTRY_BATCH_SIZE, std::time::Duration::from_hours(1));
+        for i in 0..PROGRESS_EVERY {
+            assert!(
+                b.push(entry(&format!("/f{i}"))).is_none(),
+                "未达条数阈值不应自行出批"
+            );
+        }
+        let flushed = b.take().expect("发 Progress 前必须能取出这半批，否则前端与后端无法恒等");
+        assert_eq!(
+            flushed.len() as u64,
+            PROGRESS_EVERY,
+            "flush 出的批须恰好覆盖 Progress 已计入的那些 entry"
+        );
+        assert!(b.take().is_none(), "flush 后缓冲须为空，避免同一批被推两次");
     }
 
     /// 建一棵 root/[a(dir)/f1(100), big(dir)/f2(500)], 手工组装（不走 walk）。
