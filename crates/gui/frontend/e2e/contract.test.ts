@@ -111,6 +111,7 @@ describe("IPC 契约守卫（R4）", () => {
     "resolve_leftovers",
     "uninstall",
     "analyze",
+    "cancel_analyze",
     "classify_marked",
     "attribute_nodes",
     "large_files",

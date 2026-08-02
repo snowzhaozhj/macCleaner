@@ -11,7 +11,7 @@ use mc_core::large_files::{
     large_files_from_tree, LargeFileReport, DEFAULT_LARGE_FILE_THRESHOLD, MAX_LARGE_FILES,
 };
 use mc_core::models::{CleanReport, DeleteMode, DirNode, SafetyLevel, ScanItem};
-use mc_core::progress::{AnalyzeEvent, ProgressEvent};
+use mc_core::progress::{AnalyzeEntry, AnalyzeEvent, ProgressEvent};
 use mc_core::rules::{attributions_for_paths, deletion_evidence_for_paths, Attribution};
 use mc_core::{analyze_walk_with_skips, IncrementalTreeBuilder};
 use serde::Serialize;
@@ -24,6 +24,61 @@ use crate::AppState;
 
 /// 每处理 N 个文件向前端推一次进度快照（对齐核心 500 的粒度）。
 const PROGRESS_EVERY: u64 = 500;
+
+/// 批量推送 entry 的条数阈值。每次 `Channel::send` 都是一次跨进程 `webview.eval`，
+/// 逐条推送会让消息条数与节点数同阶；批量把它压到 1/N。
+const ENTRY_BATCH_SIZE: usize = 512;
+
+/// 批量推送 entry 的时间阈值。只靠条数阈值时，稀疏目录（每个目录仅几项）会让尾批长时间不发出，
+/// 前端看起来卡住；时间阈值保证即使条数不足也按节奏出批。
+const ENTRY_BATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// entry 批聚合器：按条数或时间双阈值决定何时把已累积的 entry 交出去。
+///
+/// 做成独立类型而非闭包内的裸变量，是为了让「何时出批」这条判据可单测——
+/// 它是本轮性能判据（emit 次数有明确上界）的唯一来源。
+/// 时间靠每条 entry 查 `Instant::elapsed()`：`on_entry` 是同步回调，没有定时器载体；
+/// `Instant::now()` 在 macOS 是 `mach_absolute_time`，相对每 entry 的 `lstat` 可忽略。
+struct EntryBatcher {
+    buffer: Vec<AnalyzeEntry>,
+    last_flush: std::time::Instant,
+    size_threshold: usize,
+    interval: std::time::Duration,
+}
+
+impl EntryBatcher {
+    /// 预分配的上界。`size_threshold` 来自调用方，直接拿它 `with_capacity` 会在阈值极大时
+    /// 容量溢出（测试用 `usize::MAX` 隔离时间判据时撞到过）。预分配只是省重分配，不必等于阈值。
+    const PREALLOC_CAP: usize = 1024;
+
+    fn new(size_threshold: usize, interval: std::time::Duration) -> Self {
+        Self {
+            buffer: Vec::with_capacity(size_threshold.min(Self::PREALLOC_CAP)),
+            last_flush: std::time::Instant::now(),
+            size_threshold,
+            interval,
+        }
+    }
+
+    /// 收下一条 entry；达阈值则返回该批，否则返回 `None`。
+    fn push(&mut self, entry: AnalyzeEntry) -> Option<Vec<AnalyzeEntry>> {
+        self.buffer.push(entry);
+        if self.buffer.len() >= self.size_threshold || self.last_flush.elapsed() >= self.interval {
+            return self.take();
+        }
+        None
+    }
+
+    /// 取出当前累积批（不足阈值也取）。遍历结束前必须调用一次，否则尾批丢失（R3）。
+    fn take(&mut self) -> Option<Vec<AnalyzeEntry>> {
+        if self.buffer.is_empty() {
+            return None;
+        }
+        self.last_flush = std::time::Instant::now();
+        let next = Vec::with_capacity(self.size_threshold.min(Self::PREALLOC_CAP));
+        Some(std::mem::replace(&mut self.buffer, next))
+    }
+}
 
 fn dir_name(path: &Path) -> String {
     path.file_name()
@@ -215,54 +270,93 @@ fn authorize_marked_delete(
     Ok(())
 }
 
-/// 流式增量建树。进度经 `on_event` 推前端；finalize 后的树存入 `last_analyze`
+/// `analyze` 的结构化结果。
+///
+/// 取消与失败必须在**返回形状**上可判别，而非靠前端匹配错误文案：前端要按原因分流到
+/// 两个不同相位（取消 → 可浏览的 partial、失败 → idle + 错误），若靠匹配「分析已取消」
+/// 这类中文串，任何文案改动都会静默把取消误判为错误、把半截树扔掉（KTD11）。
+/// 故取消走 `Ok(AnalyzeOutcome { completed: false, tree: None })`，只有真实失败才 `Err`。
+#[derive(Debug, Clone, Serialize)]
+pub struct AnalyzeOutcome {
+    /// 分析是否跑到自然完成。`false` 表示被取消——此时 `tree` 为 `None` 且权威槽未写入，
+    /// 前端持有的增量树是半截的，不得据它删除。
+    pub completed: bool,
+    /// 完整的权威树；仅 `completed` 为真时存在。
+    pub tree: Option<DirNode>,
+}
+
+/// 流式增量建树。进度与 entry 批经 `on_event` 推前端；finalize 后的树存入 `last_analyze`
 /// 供 `delete_marked` 收集，同时回传前端导航。
 #[tauri::command]
 pub async fn analyze(
     app: AppHandle,
     root: PathBuf,
     on_event: Channel<AnalyzeEvent>,
-) -> Result<DirNode, String> {
+) -> Result<AnalyzeOutcome, String> {
     // begin_operation 安装本次分析专属取消 flag（R-review：不再复位共享 flag）。
     // slot.begin() 领代次，须在 spawn_blocking 前调用。
     let (cancelled, last_analyze) = {
         let state = app.state::<AppState>();
-        (state.begin_operation(), state.last_analyze.clone())
+        // begin_analyze 而非 begin_operation：analyze 的取消须可定向寻址，否则任何后续命令
+        // 启动都会让取消按钮变成哑按钮（KTD8）。
+        (state.begin_analyze(), state.last_analyze.clone())
     };
     let ticket = last_analyze.begin();
     let outcome = tauri::async_runtime::spawn_blocking(move || {
         let mut tree = DirNode::new_dir(root.clone(), dir_name(&root));
         let mut builder = IncrementalTreeBuilder::new();
         let mut file_count: u64 = 0;
+        let mut batcher = EntryBatcher::new(ENTRY_BATCH_SIZE, ENTRY_BATCH_INTERVAL);
         // on_skip 在 park worker 线程回调（需 Send+Sync）：用共享集合去重，并在遍历结束后
         // 从权威树剪掉这些未完整读取的目录（R5：跳过项永不进入待删集）。
         let skipped = Arc::new(Mutex::new(HashSet::new()));
         let skip_sink = Arc::clone(&skipped);
         let skip_channel = on_event.clone();
+        let skip_cancelled = Arc::clone(&cancelled);
         analyze_walk_with_skips(
             &root,
             || cancelled.load(Ordering::Relaxed),
             |name, path, size, is_file| {
+                // 批载荷需要 path 的副本：原值随即被 move 进 integrate_entry 喂后端权威树
+                // （KTD1b）。这是本轮唯一新增的每 entry 分配。
+                let entry = AnalyzeEntry { name: name.clone(), path: path.clone(), size, is_file };
                 builder.integrate_entry(&mut tree, name, path, size, is_file);
                 if is_file {
                     file_count += 1;
-                    if file_count.is_multiple_of(PROGRESS_EVERY) {
-                        let _ = on_event.send(AnalyzeEvent::Progress {
-                            file_count,
-                            total_size: tree.size,
-                        });
-                    }
+                }
+                // 取消后丢弃事件，与 reporter.rs 的 TauriReporter 同构：否则已入队的批仍会
+                // 送达前端，污染下一轮分析的树（此前这条路径没有该护栏）。
+                if cancelled.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(entries) = batcher.push(entry) {
+                    let _ = on_event.send(AnalyzeEvent::EntryBatch { entries });
+                }
+                if is_file && file_count.is_multiple_of(PROGRESS_EVERY) {
+                    // Progress 同时充当前后端树的在线对账探针：total_size 取后端权威树的
+                    // 当前根 size，前端增量树须与之恒等（KTD4）。
+                    let _ = on_event.send(AnalyzeEvent::Progress {
+                        file_count,
+                        total_size: tree.size,
+                    });
                 }
             },
             move |path| {
                 let mut paths = skip_sink.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                 let is_new = paths.insert(path.clone());
                 drop(paths);
-                if is_new {
+                if is_new && !skip_cancelled.load(Ordering::Relaxed) {
                     let _ = skip_channel.send(AnalyzeEvent::SkippedNoPermission { path });
                 }
             },
         );
+        // 尾批：条数不足阈值的最后一批必须发出，否则前端增量树恒缺尾（R3）。取消路径同样
+        // flush，让 partial 相位的半截树尽量完整。
+        if let Some(entries) = batcher.take() {
+            if !cancelled.load(Ordering::Relaxed) {
+                let _ = on_event.send(AnalyzeEvent::EntryBatch { entries });
+            }
+        }
         // 取消后 analyze_walk 提前返回，树是**不完整**的——此时不 finalize、不发 Finished、
         // 不存树，返回 None，避免前端把半截结果当完整分析继续删除（R-review codex-P1）。
         if cancelled.load(Ordering::Relaxed) {
@@ -280,11 +374,30 @@ pub async fn analyze(
     })
     .await
     .map_err(|e| format!("分析线程异常: {e}"))??;
-    let tree = outcome.ok_or_else(|| "分析已取消".to_string())?;
-    // 取消路径已在 outcome==None 时提前返回，不 commit（保持 R-review codex-P1：
-    // 半截树不写槽）。仅完整树经代次守卫写槽，乱序完成时旧分析不覆盖新树（见 slot.rs）。
+    // 取消不是错误：返回 completed=false 让前端进 partial 相位（半截树可浏览、删除禁用），
+    // 而非让它去匹配错误文案（KTD11）。此路径不 commit，权威槽仍无本轮树。
+    let Some(tree) = outcome else {
+        return Ok(AnalyzeOutcome { completed: false, tree: None });
+    };
+    // 仅完整树经代次守卫写槽，乱序完成时旧分析不覆盖新树（见 slot.rs）。
     last_analyze.commit(ticket, tree.clone())?;
-    Ok(tree)
+    Ok(AnalyzeOutcome { completed: true, tree: Some(tree) })
+}
+
+/// 定向取消当前分析，返回是否确有分析可取消。
+///
+/// 与 `cancel_scan` 的区别是**寻址**：`cancel_scan` 对「最近启动的那个操作」置位，而
+/// analyzing 期任何命令（切 tab 后的扫描、`delete_marked`）都会经 `begin_operation` 换掉
+/// 那个槽，使取消落到别人身上、analyze 反而取消不掉（KTD8）。本命令只对 analyze 的 flag 置位。
+/// 返回值让前端能区分「已请求取消」与「本会话尚未分析过」，不必靠超时猜测。
+///
+/// 声明为 async 使 `AppHandle` move 进 future，与 `cancel_scan` 及其余命令一致（KTD-5）；
+/// 置位本身瞬时非阻塞，故把它放进 `spawn_blocking` 只为满足该签名约束，无额外开销。
+#[tauri::command]
+pub async fn cancel_analyze(app: AppHandle) -> bool {
+    tauri::async_runtime::spawn_blocking(move || app.state::<AppState>().request_cancel_analyze())
+        .await
+        .unwrap_or(false)
 }
 
 /// 移废纸篓删除被标记的目录/文件（恒用 `DeleteMode::Trash`，R7/AE3）。
@@ -331,6 +444,60 @@ pub async fn delete_marked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(path: &str) -> AnalyzeEntry {
+        AnalyzeEntry { name: path.into(), path: PathBuf::from(path), size: 1, is_file: true }
+    }
+
+    /// 条数阈值：满批即出，且出批后缓冲清空（下一条不会带出上一批的内容）。
+    #[test]
+    fn batcher_flushes_at_size_threshold() {
+        // interval 取足够大，隔离出条数这一条判据。
+        let mut b = EntryBatcher::new(3, std::time::Duration::from_hours(1));
+        assert!(b.push(entry("/a")).is_none(), "未满不出批");
+        assert!(b.push(entry("/b")).is_none(), "未满不出批");
+        let batch = b.push(entry("/c")).expect("满 3 条应出批");
+        assert_eq!(batch.len(), 3);
+        assert!(b.push(entry("/d")).is_none(), "出批后缓冲须已清空，第 4 条重新计数");
+    }
+
+    /// 时间阈值：条数不足也按节奏出批——否则稀疏目录（每目录仅几项）会让前端长时间看不到更新。
+    #[test]
+    fn batcher_flushes_at_time_threshold() {
+        // size 阈值取极大，隔离出时间这一条判据。
+        let mut b = EntryBatcher::new(usize::MAX, std::time::Duration::ZERO);
+        let batch = b.push(entry("/a")).expect("interval 为 0 时首条即达时间阈值");
+        assert_eq!(batch.len(), 1);
+    }
+
+    /// 尾批：条数不足阈值时 `take` 仍须交出，否则前端增量树恒缺最后一批（R3）。
+    #[test]
+    fn batcher_take_yields_partial_tail_batch() {
+        let mut b = EntryBatcher::new(512, std::time::Duration::from_hours(1));
+        assert!(b.push(entry("/a")).is_none());
+        assert!(b.push(entry("/b")).is_none());
+        let tail = b.take().expect("不足阈值的尾批也须交出");
+        assert_eq!(tail.len(), 2, "尾批须含全部未发出的 entry");
+        assert!(b.take().is_none(), "取空后再取应无批，避免重复推送同一批");
+    }
+
+    /// 批量把 emit 次数压到 ⌈N/阈值⌉ 量级：这是「emit 不与节点数同阶」这条性能判据的锚。
+    /// 断言具体上界而非「变少了」——后者对任何实现都成立，绿着骗人。
+    #[test]
+    fn batching_bounds_emit_count_by_ceil_div() {
+        let mut b = EntryBatcher::new(512, std::time::Duration::from_hours(1));
+        let mut emits = 0;
+        for i in 0..10_000 {
+            if b.push(entry(&format!("/f{i}"))).is_some() {
+                emits += 1;
+            }
+        }
+        if b.take().is_some() {
+            emits += 1;
+        }
+        // 10000 / 512 = 19.53 → 19 满批 + 1 尾批
+        assert_eq!(emits, 20, "10000 条经 512 阈值应恰好 20 次 emit，而非 10000 次");
+    }
 
     /// 建一棵 root/[a(dir)/f1(100), big(dir)/f2(500)], 手工组装（不走 walk）。
     fn sample_tree() -> DirNode {

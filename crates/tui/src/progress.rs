@@ -223,6 +223,38 @@ pub(crate) fn handle_progress(app: &mut App, evt: ProgressEvent) {
 
 // ===== Analyze 事件处理（拆分为 entry 和 finished 解决借用冲突）=====
 
+/// 把一条 entry 并入 live 树并更新统计。`Entry` 与 `EntryBatch` 共用它——
+/// 批量只是传输形状的差别，插入语义必须同源，否则两条路径会各自漂移。
+fn integrate_live_entry(
+    app: &mut App,
+    builder: &mut IncrementalTreeBuilder,
+    name: String,
+    path: std::path::PathBuf,
+    size: u64,
+    is_file: bool,
+) {
+    if let AppState::AnalyzingLive {
+        tree_root,
+        file_count,
+        total_size,
+        user_navigated,
+        cursor,
+        ..
+    } = &mut app.state
+    {
+        let _ = builder.integrate_entry(tree_root, name, path, size, is_file);
+        if is_file {
+            *file_count += 1;
+            *total_size += size;
+        }
+        if !*user_navigated {
+            // 跟随最大项：显示层按 size 降序排列，最大项恒在显示序 0，
+            // 故未手动导航时把光标钉在 0 即自动跟随当前最大子项。
+            *cursor = 0;
+        }
+    }
+}
+
 /// 处理 `AnalyzeEvent::Entry` 和 Progress（不修改 `analyze_rx`）
 pub(crate) fn handle_analyze_entry(
     app: &mut App,
@@ -235,26 +267,19 @@ pub(crate) fn handle_analyze_entry(
             path,
             size,
             is_file,
-        } => {
-            if let AppState::AnalyzingLive {
-                tree_root,
-                file_count,
-                total_size,
-                user_navigated,
-                cursor,
-                ..
-            } = &mut app.state
-            {
-                let _ = builder.integrate_entry(tree_root, name, path, size, is_file);
-                if is_file {
-                    *file_count += 1;
-                    *total_size += size;
-                }
-                if !*user_navigated {
-                    // 跟随最大项：显示层按 size 降序排列，最大项恒在显示序 0，
-                    // 故未手动导航时把光标钉在 0 即自动跟随当前最大子项。
-                    *cursor = 0;
-                }
+        } => integrate_live_entry(app, builder, name, path, size, is_file),
+        AnalyzeEvent::EntryBatch { entries } => {
+            // TUI 自己的 channel 只发逐条 Entry（见 command.rs），但事件类型是三面共享的：
+            // 显式消费批量形状，使将来任一生产方改用批量时 TUI 不需要同步改动。
+            for entry in entries {
+                integrate_live_entry(
+                    app,
+                    builder,
+                    entry.name,
+                    entry.path,
+                    entry.size,
+                    entry.is_file,
+                );
             }
         }
         AnalyzeEvent::Progress { .. } => { /* 统计已在 Entry 中更新 */ }
