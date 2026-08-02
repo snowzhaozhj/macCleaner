@@ -7,6 +7,7 @@ import {
   scanItem,
   dirNode,
   analyzeStream,
+  analyzeCompleted,
   largeFileReport,
   nodeAttributions,
   FAKE_HOME,
@@ -218,7 +219,7 @@ test("shot: analyze 树导航与大文件清单", async ({ page }) => {
   ];
   await installTauriMock(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(412_338, 186 * GB), result: tree },
+    analyze: { events: analyzeStream(412_338, 186 * GB), result: analyzeCompleted(tree) },
     large_files: { result: largeFileReport(bigFiles) },
     // 归因让清单显示「命中了哪条规则」而非一片「未识别」——Docker.raw 命中 Risky
     // 规则，正好在门面上展示「危险项会被标出来」这件事。

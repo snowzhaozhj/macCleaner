@@ -10,6 +10,7 @@ import {
   appInfo,
   dirNode,
   analyzeStream,
+  analyzeCompleted,
 } from "./support/fixtures";
 
 // 命令面板路由内动作命令 E2E（U5 / R1–R6）。
@@ -139,7 +140,7 @@ test("R6/R3 Analyze：删除命令用『删除标记』词汇；执行走 openCo
   });
   await installTauriMock(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(1, 100 * MB), result: tree },
+    analyze: { events: analyzeStream(1, 100 * MB), result: analyzeCompleted(tree) },
     classify_marked: { result: [] }, // 后端未回该路径 → openConfirm fallback 保守归 Risky（fail-closed）
   });
   await page.goto("/");
@@ -174,7 +175,7 @@ test("R2 Analyze：无标记时不出现『删除标记』命令", async ({ page
   });
   await installTauriMock(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(1, 10 * MB), result: tree },
+    analyze: { events: analyzeStream(1, 10 * MB), result: analyzeCompleted(tree) },
   });
   await page.goto("/");
   await page.getByRole("navigation", { name: "功能切换" }).getByRole("button", { name: "分析", exact: true }).click();

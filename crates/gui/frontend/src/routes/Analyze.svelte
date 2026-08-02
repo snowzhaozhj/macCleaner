@@ -98,17 +98,28 @@
   let largeFilesReloadToken = $state(0);
 
   const analyzing = $derived(phase === "analyzing");
+  /** 是否可浏览层数据。取消后的半截树仍可看，只是不能删。 */
+  const browsable = $derived(
+    phase === "analyzing" || phase === "partial" || phase === "ready",
+  );
+  /**
+   * 后端 `last_analyze` 权威槽是否持有**本轮**的完整树。
+   *
+   * 一切读该槽的能力（大文件清单、删除）都以此为前提。analyzing 与 partial 期它是空的或
+   * 留着上一轮的树；`deleting` 期它仍是本轮的树，故清单必须继续挂载——删除期卸载会丢掉
+   * 展开态与已取的清单，删完回 ready 时组件重新挂载为折叠态。
+   * 做成派生量而非各处枚举相位：同一事实在两处枚举必然漂移。
+   */
+  const hasAuthoritativeTree = $derived(phase === "ready" || phase === "deleting");
   /**
    * 是否可发起删除。**单一判据**，被按钮、Cmd+K 命令与 `openConfirm` 的函数体守卫共同引用。
    *
    * 「哪些相位可删」这条事实会出现在多处（按钮 disabled、命令可见性、后端前置校验、e2e 断言、
-   * 文案），各处写一遍 `phase === "ready"` 必然漂移——同一事实在 N 处表达就会在 N 处漂。
-   * analyzing 与 partial 都不可删，理由见 `Phase` 的文档注释（R9/KTD7）。
+   * 文案），各处写一遍必然漂移——同一事实在 N 处表达就会在 N 处漂。删除的前提与清单同源：
+   * 权威槽须持有本轮树；再排除已在删除中的相位（R9/KTD7）。
    */
-  const canDelete = $derived(phase === "ready" && marked.size > 0);
-  /** 是否可浏览层数据。取消后的半截树仍可看，只是不能删。 */
-  const browsable = $derived(
-    phase === "analyzing" || phase === "partial" || phase === "ready",
+  const canDelete = $derived(
+    hasAuthoritativeTree && phase !== "deleting" && marked.size > 0,
   );
 
   // ---- Cmd+K 命令面板路由动作命令（U4）。Analyze 是「浏览+逐项标记」模型：删除命令用
@@ -253,9 +264,13 @@
     rafId = 0;
     const batches = pendingBatches;
     pendingBatches = [];
-    // 相位/轮次守卫：resolve 后 live 已置 null、树已换成权威树，迟到的批次一律丢弃
-    // （照 Clean.svelte 的 flush 那道相位守卫）。
-    if (id !== runId || !live || phase !== "analyzing") return;
+    // 轮次与建树器守卫：resolve/取消后 `live` 已置 null、树已换成权威树，迟到的批次一律丢弃。
+    //
+    // 这里**不读 `phase`**：`setPhase` 走 `withViewTransition`，有 View Transitions API 时
+    // update 回调是异步执行的，而事件在 invoke 返回前同步投递——那一刻 phase 还是旧值，
+    // 拿它当守卫会把整轮批次全丢掉（首批 entry 永不上屏）。`live` 与 `runId` 是同步赋值的，
+    // 它们才是这道守卫的正确依据。
+    if (id !== runId || !live) return;
     for (const batch of batches) live.integrateBatch(batch);
     treeVersion += 1;
   }
@@ -417,13 +432,20 @@
   }
 
   /**
-   * 下钻。判据是「非文件」而**不是**「非文件且有子项」。
+   * 能否下钻。判据是「非文件」而**不是**「非文件且有子项」。
    *
-   * live 态下「子项尚未到达」与「空目录」不可区分，沿用旧判据会让下钻箭头随批次闪烁出现
-   * 与消失；进入一个还没有子项的层由渲染侧显示「正在填充」（R5）。
+   * live 态下「子项尚未到达」与「空目录」不可区分，用后者会让下钻箭头随批次闪烁出现与消失。
+   * 进入一个还没有子项的层由渲染侧显示「正在填充」（R5）。
+   *
+   * 单一判据，被 `enter()` 与行上的箭头按钮共同引用：这条事实分两处写就会漂——本轮
+   * 正是先改了 `enter()` 忘了模板，箭头一直是禁用的。
    */
+  function canEnterNode(node: DirNode): boolean {
+    return !node.is_file;
+  }
+
   function enter(node: DirNode) {
-    if (node.is_file) return;
+    if (!canEnterNode(node)) return;
     goToLevel([...navPaths, node.path]);
   }
 
@@ -682,11 +704,13 @@
         segments={levelSegments}
         scanning={analyzing}
       />
-      <!-- 扫描期不在摘要区显示错误横幅：其高度变化会推动列表位移（防跳变）；错误在完成后呈现 -->
-      {#if error && !analyzing}<p class="error" role="alert">出错：{error}</p>{/if}
       <!-- 对账告警：与 error 不同，它不阻断浏览，只声明「实时树有偏差、以完成后的权威结果为准」 -->
       {#if reconcileWarning}<p class="warn" role="status">{reconcileWarning}</p>{/if}
     {/if}
+    <!-- 错误横幅在 idle 相位也须呈现：失败（根不可读、线程异常、槽提交失败）会把相位打回
+         idle，若它留在 `phase !== "idle"` 门内，用户看到的就是「什么都没发生」（R13）。
+         扫描期仍不显示——横幅的高度变化会推动列表位移（防跳变）。 -->
+    {#if error && !analyzing}<p class="error" role="alert">出错：{error}</p>{/if}
   {/snippet}
 
   {#snippet list()}
@@ -750,7 +774,7 @@
           {#each sortedChildren as node (`${currentNode?.path}\0${node.path}`)}
             {@const isMarked = marked.has(node.path)}
             {@const isLarge = node.is_file && node.size >= LARGE_FILE}
-            {@const canEnter = !node.is_file && node.children.length > 0}
+            {@const canEnter = canEnterNode(node)}
             {@const isExpanded = expanded.has(node.path)}
             {@const panelId = reviewPanelId(node.path)}
             {@const isJumped = jumpedPath === node.path}
@@ -812,10 +836,10 @@
             </li>
           {/each}
         </ul>
-        <!-- 大文件清单只在 ready 挂载：它读后端 last_analyze 权威槽，analyzing 与 partial
-             期该槽是空或**上一轮**的树，再被本轮半截树的 existsInTree 过滤，得到的是一个
-             语义上不存在的集合（KTD9） -->
-        {#if phase === "ready"}
+        <!-- 大文件清单读后端 last_analyze 权威槽，故以 hasAuthoritativeTree 为门（KTD9）：
+             analyzing 与 partial 期该槽是空或上一轮的树，再被本轮半截树的 existsInTree 过滤，
+             得到的是一个语义上不存在的集合 -->
+        {#if hasAuthoritativeTree}
           <LargeFiles
             onJump={jumpToPath}
             currentPath={jumpedPath}
@@ -823,10 +847,12 @@
             {existsInTree}
           />
         {/if}
-        <!-- 权限跳过区在 analyzing 期即呈现：让「哪些目录读不全」尽早可见，是 R10 时序缺口
-             的用户侧解药——用户看到它就不会去标记那个不完整目录 -->
-        <SkippedNoPermission {skipped} />
       {/if}
+      <!-- 权限跳过区提到层分支**之外**：它承载的是「哪些目录读不全」这条信息，与当前层有无
+           内容无关。放在 {:else} 分支内时，被跳过的目录一旦让所在层变空，提示就跟着消失——
+           恰好在用户最需要知道原因的那一刻。补偿要做在失效本身上，不是某一条渲染路径上。
+           analyzing 期即呈现：用户看到它就不会去标记那个不完整目录（R10 时序缺口的解药）。 -->
+      <SkippedNoPermission {skipped} />
     {/if}
   {/snippet}
 

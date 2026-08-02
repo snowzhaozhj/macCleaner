@@ -1,13 +1,20 @@
 import { test, expect } from "@playwright/test";
 import {
   callsFor,
+  emitTo,
+  gate,
   installTauriMock,
   lastCall,
   releaseDeferred,
+  releaseGate,
 } from "./support/tauri-mock";
 import {
   defaultHandlers,
   analyzeStream,
+  analyzeCancelled,
+  analyzeCompleted,
+  analyzeEntry,
+  entryBatch,
   dirNode,
   cleanStream,
   cleanReport,
@@ -20,6 +27,19 @@ import {
 // U5 Analyze 流 E2E（R3 / SC5）。主干：分析→树渲染→标记→分级回查→删除；含 Risky type-to-confirm。
 
 const MB = 1024 * 1024;
+
+// 关动效：相位切换走 withViewTransition，开启动效时旧帧作为伪元素压在新 DOM 上，
+// 「相位切换后立刻断言」会读到过渡中的中间状态；analyzing 期的实时重排还会持续触发
+// animate:flip。必须用 page.emulateMedia——`test.use({ reducedMotion })` 在本仓
+// Playwright 下静默失效（配置写了不等于生效）。
+test.beforeEach(async ({ page }) => {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  // 断言它真生效，而不是相信调用成功。
+  const reduced = await page.evaluate(
+    () => matchMedia("(prefers-reduced-motion: reduce)").matches,
+  );
+  expect(reduced, "reducedMotion 须真正生效，否则过渡会污染相位断言").toBe(true);
+});
 
 function sampleTree() {
   return dirNode(FAKE_HOME, "tester", 800 * MB, {
@@ -66,7 +86,7 @@ async function gotoAnalyzeReady(page: import("@playwright/test").Page, handlers 
 test("分析：userHome→analyze 以主目录为根，树按体积降序渲染", async ({ page }) => {
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(1234, 500 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(1234, 500 * MB), result: analyzeCompleted(sampleTree()) },
   });
 
   // 树渲染：两个子节点可见。
@@ -85,7 +105,7 @@ test("权限跳过展示：analyze 流含 SkippedNoPermission 时 ready 相位�
   const skipped = ["/Users/tester/Library/Mail", "/Users/tester/Library/Containers"];
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 500 * MB, skipped), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 500 * MB, skipped), result: analyzeCompleted(sampleTree()) },
   });
 
   const toggle = page.getByRole("button", { name: /因权限跳过 2 项/ });
@@ -100,8 +120,8 @@ test("权限跳过状态隔离：重新分析无跳过项时旧提示消失", as
     ...defaultHandlers(),
     analyze: {
       sequence: [
-        { events: analyzeStream(10, 500 * MB, ["/Users/tester/Library/Mail"]), result: sampleTree() },
-        { events: analyzeStream(10, 500 * MB), result: sampleTree() },
+        { events: analyzeStream(10, 500 * MB, ["/Users/tester/Library/Mail"]), result: analyzeCompleted(sampleTree()) },
+        { events: analyzeStream(10, 500 * MB), result: analyzeCompleted(sampleTree()) },
       ],
     },
   });
@@ -122,7 +142,7 @@ const LARGE_FILES = [
 test("大文件清单：展开后按体积降序渲染，命中显示归因、未命中显示未识别", async ({ page }) => {
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     large_files: { result: largeFileReport(LARGE_FILES) },
     attribute_nodes: {
       result: nodeAttributions(LARGE_FILES.map((f) => f.path), {
@@ -147,7 +167,7 @@ test("大文件清单：展开后按体积降序渲染，命中显示归因、�
 test("大文件清单：未展开时不调 large_files（惰性），行内高亮不依赖它", async ({ page }) => {
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     large_files: { result: largeFileReport(LARGE_FILES) },
   });
 
@@ -159,7 +179,7 @@ test("大文件清单：未展开时不调 large_files（惰性），行内高�
 test("大文件清单只读：点击行不产生标记、不触发分级回查", async ({ page }) => {
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     large_files: { result: largeFileReport(LARGE_FILES) },
   });
 
@@ -178,7 +198,7 @@ test("大文件清单只读：点击行不产生标记、不触发分级回查",
 test("大文件清单：截断时披露真实总数，未截断时不显示", async ({ page }) => {
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     large_files: { result: largeFileReport(LARGE_FILES, 57) },
   });
 
@@ -192,7 +212,7 @@ test("大文件清单：归因查询失败只降级为「未识别」，不隐�
   // 归因是只读认知辅助，失败不该把已经拿到的清单顶掉（评审 P2）。
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     large_files: { result: largeFileReport(LARGE_FILES) },
     attribute_nodes: { error: "归因后端挂了" },
   });
@@ -208,8 +228,8 @@ test("大文件清单：重新分析后区块重置，不残留上次分析的�
     ...defaultHandlers(),
     analyze: {
       sequence: [
-        { events: analyzeStream(10, 800 * MB), result: sampleTree() },
-        { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+        { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
+        { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
       ],
     },
     large_files: { result: largeFileReport(LARGE_FILES) },
@@ -228,7 +248,7 @@ test("大文件清单：重新分析后区块重置，不残留上次分析的�
 test("大文件清单：空清单显示中性空态而非错误", async ({ page }) => {
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     large_files: { result: largeFileReport([]) },
   });
 
@@ -250,7 +270,7 @@ async function openLargeFiles(page: import("@playwright/test").Page) {
 test("清单跳转：面包屑走到目标所在层，目标行获得高亮", async ({ page }) => {
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     large_files: { result: largeFileReport(LARGE_FILES) },
   });
 
@@ -268,7 +288,7 @@ test("清单跳转：面包屑走到目标所在层，目标行获得高亮", as
 test("清单跳转：区块保持展开，来源行标出「当前」", async ({ page }) => {
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     large_files: { result: largeFileReport(LARGE_FILES) },
   });
 
@@ -289,7 +309,7 @@ test("清单跳转：目标不在前端树中的行被过滤掉，不给出会�
   const ghost = "/Users/tester/Ghost/gone.bin";
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     large_files: {
       result: largeFileReport([{ path: ghost, size: 900 * MB }, LARGE_FILES[0]]),
     },
@@ -310,7 +330,7 @@ test("清单跳转：目标已在当前层时只高亮，不改变层级", async
   const rootLevelBig = "/Users/tester/big.zip";
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     large_files: { result: largeFileReport([{ path: rootLevelBig, size: 200 * MB }]) },
   });
 
@@ -327,7 +347,7 @@ test("清单跳转：目标已在当前层时只高亮，不改变层级", async
 test("清单跳转：再次导航后高亮消失", async ({ page }) => {
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     large_files: { result: largeFileReport(LARGE_FILES) },
   });
 
@@ -348,8 +368,8 @@ test("清单跳转：重新分析后落点高亮与「当前」标记都不残�
     ...defaultHandlers(),
     analyze: {
       sequence: [
-        { events: analyzeStream(10, 800 * MB), result: sampleTree() },
-        { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+        { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
+        { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
       ],
     },
     large_files: { result: largeFileReport(LARGE_FILES) },
@@ -369,7 +389,7 @@ test("清单跳转只读：跳转不写标记、不触发分级回查", async ({
   // 跳转是本轮唯一新增的清单控件，只读边界不得因它松动（R5/R15）。
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     large_files: { result: largeFileReport(LARGE_FILES) },
   });
 
@@ -391,7 +411,7 @@ test("删除后清单不再列出已删项，条目数随之减少", async ({ pa
   const target = "/Users/tester/Movies/x.mov";
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     large_files: { result: largeFileReport(LARGE_FILES) },
     classify_marked: { result: pathSafety([target]) },
     delete_marked: {
@@ -420,7 +440,7 @@ test("删除后清单重取失败：沿用错误分支，不把已展示的清�
   const target = "/Users/tester/Movies/x.mov";
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     // 首次展开成功，删除后的重取失败。
     large_files: {
       sequence: [{ result: largeFileReport(LARGE_FILES) }, { error: "清单后端挂了" }],
@@ -447,7 +467,7 @@ test("标记已知 Safe 项→分级与证据回查→删除：参数精确且�
   const target = "/Users/tester/Library/Caches";
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     classify_marked: { result: pathSafety([target]) }, // Safe
     delete_marked: { events: cleanStream([target], 100 * MB), result: cleanReport([target], 100 * MB) },
   });
@@ -478,7 +498,7 @@ test("标记已知 Risky 项：规则证据可见→强制 type-to-confirm，删
   const target = "/Users/tester/Library/Developer/Xcode/Archives";
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     classify_marked: { result: pathSafety([target], [target]) }, // Risky
     delete_marked: { events: cleanStream([target], 100 * MB), result: cleanReport([target], 100 * MB) },
   });
@@ -508,7 +528,7 @@ test("标记未知路径：后端保守分为 Risky，确认框展示后果并�
   const recovery = "若仍在废纸篓可移回原处；清空废纸篓后，数据可能无法恢复";
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     classify_marked: {
       result: pathSafety([target], [target], { [target]: { impact, recovery } }),
     },
@@ -527,7 +547,7 @@ test("分级结果漏回路径：前端仍 fail-closed 为 Risky，不能直接�
   const target = "/Users/tester/Documents";
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     classify_marked: { result: [] },
   });
 
@@ -555,7 +575,7 @@ test("审查多开、三手势独立，折叠重开复用单路径证据", async
   const archive = "/Users/tester/big.zip";
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     classify_marked: {
       sequence: [
         { result: pathSafety([movies]) },
@@ -591,7 +611,7 @@ test("加载中折叠后保留结果缓存，重开不重复请求", async ({ pa
   const target = "/Users/tester/big.zip";
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     classify_marked: {
       deferred: "folded-review",
       result: pathSafety([target], [target]),
@@ -620,7 +640,7 @@ test("导航卸载旧同路径实例，旧返回不污染新实例", async ({ pa
   });
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: tree },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(tree) },
     classify_marked: {
       sequence: [
         {
@@ -653,7 +673,7 @@ test("审查失败 fail-closed，可重试且乱序只接受最后请求", async
   const target = "/Users/tester/Documents";
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     classify_marked: {
       sequence: [
         { error: "分类服务暂不可用" },
@@ -698,7 +718,7 @@ test("空集、漏回与成功未知路径保持各自的 fail-closed 证据边�
   const recovery = "请先核对内容；若仍在废纸篓可移回原处";
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     classify_marked: {
       sequence: [
         { result: [] },
@@ -734,7 +754,7 @@ test("CLI 随当前目录审查层显示；Finder 失败保留审查和标记", 
   const target = "/Users/tester/Movies";
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     classify_marked: { result: pathSafety([target]) },
     reveal_in_finder: { error: "路径不存在" },
   });
@@ -766,7 +786,7 @@ test("Finder 乱序响应只保留最后一次动作结果", async ({ page }) =>
   const target = "/Users/tester/Movies";
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     classify_marked: { result: pathSafety([target]) },
     reveal_in_finder: {
       sequence: [
@@ -792,7 +812,7 @@ test("删除已展开节点后清理审查面孔与 CLI 提示", async ({ page }
   const target = "/Users/tester/Library/Caches";
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     classify_marked: {
       sequence: [
         { result: pathSafety([target]) },
@@ -821,7 +841,7 @@ test("审查证据不授权删除，确认前再次分类并采用升级后的 R
   const target = "/Users/tester/Library/Caches";
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     classify_marked: {
       sequence: [
         { result: pathSafety([target]) },
@@ -846,7 +866,7 @@ test("720×520 审查态无横向滚动且控件可见", async ({ page }) => {
   const target = "/Users/tester/Movies";
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     classify_marked: { result: pathSafety([target]) },
   });
   await page.getByRole("button", { name: `审查 ${target}` }).click();
@@ -872,7 +892,7 @@ test("归因：命中规则的目录行显示分类名与安全字形", async ({
   const caches = "/Users/tester/Library/Caches";
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     attribute_nodes: {
       result: nodeAttributions([caches], { [caches]: { category: "系统缓存", safety: "Safe" } }),
     },
@@ -888,7 +908,7 @@ test("归因：未识别目录显示中性「未识别」，不含可删暗示",
   const documents = "/Users/tester/Documents";
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     // 归因返回该路径为 None（category/safety 皆 null）。
     attribute_nodes: { result: nodeAttributions([documents]) },
   });
@@ -903,7 +923,7 @@ test("归因只读：标注出现不改变勾选、不预选、不触发删除�
   const caches = "/Users/tester/Library/Caches";
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(10, 800 * MB), result: sampleTree() },
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     attribute_nodes: {
       result: nodeAttributions([caches], { [caches]: { category: "系统缓存", safety: "Safe" } }),
     },
@@ -918,3 +938,368 @@ test("归因只读：标注出现不改变勾选、不预选、不触发删除�
   expect(await callsFor(page, "classify_marked")).toHaveLength(0);
 });
 
+
+// ---- analyzing 期的实时导航（U5）----
+//
+// 判据纪律：analyzing 态的正向判据必须**只在该相位存在**。用事件门停在确定的文件计数上，
+// 断言底部进度行含该计数——不能用「某行可见」或「取消按钮存在」，两者与 analyzing 都不互斥
+// （行在 ready 也可见）。「它能不能绿着骗我」是每条断言前要问的那句。
+
+/** 停在中途的事件流：先推两批 entry + 一个确定计数的 Progress，然后停在门 `mid`。 */
+function liveStream() {
+  return [
+    entryBatch([
+      analyzeEntry("/Users/tester/Movies", 0, false),
+      analyzeEntry("/Users/tester/Movies/x.mov", 300 * MB),
+      analyzeEntry("/Users/tester/big.zip", 200 * MB),
+    ]),
+    { Progress: { file_count: 1234, total_size: 500 * MB } },
+    gate("mid"),
+    entryBatch([
+      analyzeEntry("/Users/tester/Documents", 0, false),
+      analyzeEntry("/Users/tester/Documents/late.bin", 700 * MB),
+    ]),
+    { Progress: { file_count: 5678, total_size: 1200 * MB } },
+    "Finished",
+  ];
+}
+
+async function gotoAnalyzeLive(
+  page: import("@playwright/test").Page,
+  extra: Record<string, unknown> = {},
+) {
+  await installTauriMock(page, {
+    ...defaultHandlers(),
+    // deferred 让 promise 悬挂在 analyzing 相位；事件门控制流推到哪。
+    analyze: {
+      events: liveStream(),
+      deferred: "run1",
+      result: analyzeCompleted(sampleTree()),
+    },
+    ...extra,
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "分析" }).click();
+  await page.getByRole("button", { name: "分析主目录" }).click();
+  // 正向判据：底部进度行的这个确定计数只在 analyzing 相位渲染。
+  await expect(page.getByText(/分析中 · 1234 个文件/)).toBeVisible();
+}
+
+test("analyzing 期：已发现的层实时渲染，可下钻并回溯", async ({ page }) => {
+  await gotoAnalyzeLive(page);
+
+  // 建树中的顶层已可见并按体积降序（x.mov 所在的 Movies 300MB 在 big.zip 200MB 之前）。
+  await expect(page.getByRole("checkbox", { name: "/Users/tester/Movies" })).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: "/Users/tester/big.zip" })).toBeVisible();
+
+  // 下钻：analyzing 期可进入已发现的目录。
+  await page.getByRole("button", { name: "进入 Movies" }).click();
+  await expect(page.getByRole("checkbox", { name: "/Users/tester/Movies/x.mov" })).toBeVisible();
+  // 仍在 analyzing（进度行的计数未变），证明下钻没有等到分析结束。
+  await expect(page.getByText(/分析中 · 1234 个文件/)).toBeVisible();
+
+  // 面包屑回溯：没有它，下钻就是单向门。
+  await page.getByRole("button", { name: "tester", exact: true }).click();
+  await expect(page.getByRole("checkbox", { name: "/Users/tester/big.zip" })).toBeVisible();
+});
+
+test("analyzing 期进入尚无子项的目录显示「正在填充」，不说成空目录", async ({ page }) => {
+  // live 态下「子项尚未到达」与「空目录」不可区分，说成空目录是错误的确定性表述（R5）。
+  // fixture 让 Documents 的目录 entry 先到、子项停在门后，正好构成这个状态。
+  const documents = "/Users/tester/Documents";
+  await installTauriMock(page, {
+    ...defaultHandlers(),
+    analyze: {
+      events: [
+        entryBatch([analyzeEntry(documents, 0, false)]),
+        { Progress: { file_count: 1234, total_size: 0 } },
+        gate("children"),
+        entryBatch([analyzeEntry(`${documents}/late.bin`, 700 * MB)]),
+        { Progress: { file_count: 5678, total_size: 700 * MB } },
+        "Finished",
+      ],
+      deferred: "run1",
+      result: analyzeCompleted(sampleTree()),
+    },
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "分析" }).click();
+  await page.getByRole("button", { name: "分析主目录" }).click();
+  await expect(page.getByText(/分析中 · 1234 个文件/)).toBeVisible();
+
+  // 下钻进去：此刻该层还没有任何子项。
+  await page.getByRole("button", { name: "进入 Documents" }).click();
+  await expect(page.getByText("正在填充这一层……")).toBeVisible();
+
+  // 子项到达后填充提示消失，真实行出现。
+  await releaseGate(page, "children");
+  await expect(page.getByRole("checkbox", { name: `${documents}/late.bin` })).toBeVisible();
+  await expect(page.getByText("正在填充这一层……")).toHaveCount(0);
+});
+
+test("analyzing 期不读后端权威槽：不调 large_files 也不调 attribute_nodes", async ({ page }) => {
+  // 断言**调用次数为 0**，而不是「区块不出现」：defaultHandlers 给这两个命令的默认结果都是空，
+  // 「命令被调了但返回空」时「区块不出现」同样成立——那是一条恒绿的假判据。
+  // 这两个命令是 Analyze 独占的（别的 tab 不调），故可断言绝对值 0。
+  await gotoAnalyzeLive(page);
+
+  expect(await callsFor(page, "large_files")).toHaveLength(0);
+  expect(await callsFor(page, "attribute_nodes")).toHaveLength(0);
+  // 反向复核：清单区块也确实没渲染（正向判据之后的复核才安全）。
+  await expect(page.getByRole("button", { name: /大文件/ })).toHaveCount(0);
+});
+
+test("analyzing 期标记后体积继续增长，确认框显示增长后的大小", async ({ page }) => {
+  // 若实现存的是标记时刻的 size 快照，这条会显示 300MB 而非增长后的值。fixture 必须让
+  // 被标记目录在标记**之后**继续增长，否则错误实现也能通过。
+  const documents = "/Users/tester/Documents";
+  await installTauriMock(page, {
+    ...defaultHandlers(),
+    analyze: {
+      events: [
+        entryBatch([
+          analyzeEntry(documents, 0, false),
+          analyzeEntry(`${documents}/a.bin`, 100 * MB),
+        ]),
+        { Progress: { file_count: 1234, total_size: 100 * MB } },
+        gate("grow"),
+        entryBatch([analyzeEntry(`${documents}/b.bin`, 900 * MB)]),
+        { Progress: { file_count: 5678, total_size: 1000 * MB } },
+        "Finished",
+      ],
+      deferred: "run1",
+      result: analyzeCompleted(sampleTree()),
+    },
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "分析" }).click();
+  await page.getByRole("button", { name: "分析主目录" }).click();
+  await expect(page.getByText(/分析中 · 1234 个文件/)).toBeVisible();
+
+  // 标记 Documents（此刻 100MB）。
+  await page.getByRole("checkbox", { name: documents }).check();
+  await expect(page.getByText(/已标记 1 项 · 100(\.0)? MiB/)).toBeVisible();
+
+  // 放行第二批：Documents 增长到 1000MB。汇总须跟着涨。
+  await releaseGate(page, "grow");
+  await expect(page.getByText(/已标记 1 项 · 1000 MiB/)).toBeVisible();
+});
+
+test("跳过项被上报后从树摘除并撤销其标记", async ({ page }) => {
+  // 分两段断言：先证明标记**成功**（已标记 1 项），再证明撤销（回到 0 项）。合成一条就
+  // 分不清「守住了」与「压根没开放标记」。
+  const mail = "/Users/tester/Library/Mail";
+  await installTauriMock(page, {
+    ...defaultHandlers(),
+    analyze: {
+      events: [
+        entryBatch([
+          // 中间层 Library 必须一起到达：livetree 按路径定位父，父未到达时该项停在暂存里
+          // （这正是暂存逻辑该有的行为）。
+          analyzeEntry("/Users/tester/Library", 0, false),
+          analyzeEntry(mail, 0, false),
+          analyzeEntry(`${mail}/partial.mbox`, 320 * MB),
+        ]),
+        { Progress: { file_count: 1234, total_size: 320 * MB } },
+        gate("skip"),
+        { SkippedNoPermission: { path: mail } },
+        { Progress: { file_count: 5678, total_size: 0 } },
+        "Finished",
+      ],
+      deferred: "run1",
+      result: analyzeCompleted(sampleTree()),
+    },
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "分析" }).click();
+  await page.getByRole("button", { name: "分析主目录" }).click();
+  await expect(page.getByText(/分析中 · 1234 个文件/)).toBeVisible();
+
+  // Mail 在 Library 层之下：先下钻（顶层显示的是 Library）。
+  await page.getByRole("button", { name: "进入 Library" }).click();
+  // 第一段：标记成功。
+  await page.getByRole("checkbox", { name: mail }).check();
+  await expect(page.getByText(/已标记 1 项/)).toBeVisible();
+
+  // 第二段：skip 到达 → 该路径从树摘除、标记撤销、权限区出现。
+  await releaseGate(page, "skip");
+  await expect(page.getByText(/已标记 1 项/)).toHaveCount(0);
+  await expect(page.getByRole("checkbox", { name: mail })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /因权限跳过 1 项/ })).toBeVisible();
+});
+
+test("取消后进 partial：半截树可浏览，标记项仍无法删除", async ({ page }) => {
+  // 三道一起断言：按钮 disabled + 命令面板无「删除标记」+ 未发出 classify_marked。
+  // 只断言按钮 disabled 有风险——marked 为空时它本来就 disabled。
+  await installTauriMock(page, {
+    ...defaultHandlers(),
+    analyze: {
+      events: [
+        entryBatch([
+          analyzeEntry("/Users/tester/big.zip", 200 * MB),
+        ]),
+        { Progress: { file_count: 1234, total_size: 200 * MB } },
+      ],
+      deferred: "run1",
+      // 取消：completed=false、无树。前端据**形状**判定，不匹配文案。
+      result: analyzeCancelled(),
+    },
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "分析" }).click();
+  await page.getByRole("button", { name: "分析主目录" }).click();
+  await expect(page.getByText(/分析中 · 1234 个文件/)).toBeVisible();
+
+  // 标记一项后取消。
+  await page.getByRole("checkbox", { name: "/Users/tester/big.zip" }).check();
+  await expect(page.getByText(/已标记 1 项/)).toBeVisible();
+  await page.getByRole("button", { name: "取消" }).click();
+  await releaseDeferred(page, "run1");
+
+  // partial：进度行换成「已取消 · 结果不完整」。
+  await expect(page.getByText(/已取消 · 结果不完整/)).toBeVisible();
+  // 半截树仍可浏览。
+  await expect(page.getByRole("checkbox", { name: "/Users/tester/big.zip" })).toBeVisible();
+  // 三道删除禁用判据。
+  await expect(page.getByRole("button", { name: "删除标记" })).toHaveCount(0);
+  await page.keyboard.press("Meta+k");
+  await expect(page.getByPlaceholder(/搜索|命令/)).toBeVisible();
+  await expect(page.getByText("删除标记", { exact: true })).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  expect(await callsFor(page, "classify_marked")).toHaveLength(0);
+});
+
+test("取消走定向取消命令，不走通用 cancel_scan", async ({ page }) => {
+  // cancel_scan 对「最近启动的那个操作」置位，analyzing 期任何命令都会顶掉那个槽，
+  // 使这一下取消落到别人身上（KTD8/R16）。
+  //
+  // 断言的是**这一次点击引起的增量**，不是 cancel_scan 的全程计数：切到分析 tab 时
+  // Clean 组件会清理它自己的扫描（调一次 cancel_scan），那与本判据无关。
+  await gotoAnalyzeLive(page);
+  const scanCancelsBefore = (await callsFor(page, "cancel_scan")).length;
+
+  await page.getByRole("button", { name: "取消" }).click();
+
+  expect(await callsFor(page, "cancel_analyze")).toHaveLength(1);
+  expect(await callsFor(page, "cancel_scan")).toHaveLength(scanCancelsBefore);
+});
+
+test("根不可读时回 idle 并报错，不显示为「分析完成 0 B」", async ({ page }) => {
+  // 流式后前端自行合成根节点，故 tree 恒非空——旧的 `if (tree) setPhase("ready")` 分流
+  // 会让这条路径显示成「分析完成」。相位须由 promise 的失败决定（R13）。
+  await installTauriMock(page, {
+    ...defaultHandlers(),
+    analyze: {
+      events: [{ Progress: { file_count: 0, total_size: 0 } }],
+      error: "分析根目录无访问权限",
+    },
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "分析" }).click();
+  await page.getByRole("button", { name: "分析主目录" }).click();
+
+  await expect(page.getByRole("alert")).toContainText("分析根目录无访问权限");
+  // 回 idle：起始按钮重新出现，且不显示已完成的层数据。
+  await expect(page.getByRole("button", { name: "分析主目录" })).toBeVisible();
+});
+
+test("finalize 用权威树替换增量树，且不把导航重置到根", async ({ page }) => {
+  // 权威树与事件流构造的树**有意不同**：权威树含一个只在 result 里出现的兄弟节点。
+  // 不这样构造，「用权威树替换」与「压根没替换」都会通过，rAF 覆写权威树的缺陷也测不出。
+  await installTauriMock(page, {
+    ...defaultHandlers(),
+    analyze: {
+      events: [
+        entryBatch([
+          analyzeEntry("/Users/tester/Movies", 0, false),
+          analyzeEntry("/Users/tester/Movies/x.mov", 300 * MB),
+        ]),
+        { Progress: { file_count: 1234, total_size: 300 * MB } },
+        gate("done"),
+        "Finished",
+      ],
+      deferred: "run1",
+      result: analyzeCompleted(sampleTree()),
+    },
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "分析" }).click();
+  await page.getByRole("button", { name: "分析主目录" }).click();
+  await expect(page.getByText(/分析中 · 1234 个文件/)).toBeVisible();
+
+  // 先下钻到 Movies 层。
+  await page.getByRole("button", { name: "进入 Movies" }).click();
+  await expect(page.getByRole("checkbox", { name: "/Users/tester/Movies/x.mov" })).toBeVisible();
+
+  // 让分析完成。
+  await releaseGate(page, "done");
+  await releaseDeferred(page, "run1");
+  await expect(page.getByRole("button", { name: "重新分析" })).toBeVisible();
+
+  // 导航未回到根：仍在 Movies 层（R14——GUI 用绝对路径做坐标，finalize 不会让它失效）。
+  await expect(page.getByRole("checkbox", { name: "/Users/tester/Movies/x.mov" })).toBeVisible();
+  // 回到根后能看到**只在权威树里**存在的兄弟节点，证明替换真的发生了。
+  await page.getByRole("button", { name: "tester", exact: true }).click();
+  await expect(page.getByRole("checkbox", { name: "/Users/tester/big.zip" })).toBeVisible();
+});
+
+test("上一轮的迟到 entry 批不进入本轮的树", async ({ page }) => {
+  // 留存 channel 句柄向**第一次** analyze 调用推事件，是测这条竞态的唯一途径。
+  //
+  // 关键：第二轮必须仍在 **analyzing** 相位（此时 `live` 非 null），否则 resolve 后
+  // `live` 已置 null，那道守卫就独自兜住了污染，`runId` 令牌成为冗余——测试会绿，
+  // 但它验的不是自己声称的那道护栏。第二轮用 deferred 悬挂以停在 analyzing。
+  await installTauriMock(page, {
+    ...defaultHandlers(),
+    analyze: {
+      sequence: [
+        {
+          events: [
+            entryBatch([analyzeEntry("/Users/tester/round1.bin", 111 * MB)]),
+            { Progress: { file_count: 1, total_size: 111 * MB } },
+          ],
+          deferred: "run1",
+          result: analyzeCancelled(),
+        },
+        {
+          events: [
+            entryBatch([analyzeEntry("/Users/tester/round2.bin", 222 * MB)]),
+            { Progress: { file_count: 4321, total_size: 222 * MB } },
+          ],
+          deferred: "run2",
+          result: analyzeCompleted(sampleTree()),
+        },
+      ],
+    },
+  });
+  await page.goto("/");
+  await page.getByRole("button", { name: "分析" }).click();
+  await page.getByRole("button", { name: "分析主目录" }).click();
+  await expect(page.getByText(/分析中 · 1 个文件/)).toBeVisible();
+
+  // 取消第一轮并开第二轮；第二轮停在 analyzing（live 非 null）。
+  await page.getByRole("button", { name: "取消" }).click();
+  await releaseDeferred(page, "run1");
+  await expect(page.getByText(/已取消 · 结果不完整/)).toBeVisible();
+  await page.getByRole("button", { name: "重新分析" }).click();
+  await expect(page.getByText(/分析中 · 4321 个文件/)).toBeVisible();
+  await expect(page.getByRole("checkbox", { name: "/Users/tester/round2.bin" })).toBeVisible();
+
+  // 向第一轮的 channel（invocation 0）推一条迟到批次。此刻 live 非 null，故拦住它的
+  // 只能是轮次令牌——这条断言因此真正压迫那道护栏。
+  //
+  // 变异验证记录：`runId` 令牌在两处（事件 handler 与 commitPending），是纵深防御。
+  // 只破坏其中一处时本测试仍绿（另一处兜住了）；两处都破坏才变红。故它压迫的是这对
+  // 守卫的**合集**，不是单独任一处——改动其中一处时不要以为本测试会替你兜住。
+  await emitTo(page, "analyze", 0, [
+    entryBatch([analyzeEntry("/Users/tester/ghost.bin", 999 * MB)]),
+  ]);
+  await expect(page.getByRole("checkbox", { name: "/Users/tester/ghost.bin" })).toHaveCount(0);
+  await expect(page.getByRole("checkbox", { name: "/Users/tester/round2.bin" })).toBeVisible();
+});
+
+test("事件门在门名不存在时抛错，不静默通过", async ({ page }) => {
+  // 护栏自身的测试：releaseGate 静默 no-op 会让测试靠时序侥幸通过。
+  await gotoAnalyzeLive(page);
+  await expect(releaseGate(page, "nonexistent")).rejects.toThrow(/Event gate is not waiting/);
+});
