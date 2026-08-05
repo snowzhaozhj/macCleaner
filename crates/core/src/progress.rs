@@ -47,6 +47,17 @@ impl ProgressReporter for NoopReporter {
     fn on_event(&self, _event: ProgressEvent) {}
 }
 
+/// 一条 analyze entry 的载荷。批量推送（`AnalyzeEvent::EntryBatch`）用它承载每一项，
+/// 与单条 `AnalyzeEvent::Entry` 的字段逐一同形，便于消费方共用同一套插入逻辑。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnalyzeEntry {
+    pub name: String,
+    pub path: PathBuf,
+    /// 文件的字节大小；目录为 0
+    pub size: u64,
+    pub is_file: bool,
+}
+
 /// 磁盘分析增量遍历事件，通过独立 channel 传输，不经过 `ProgressReporter`。
 /// 同样派生 `Serialize`/`Deserialize` 供 GUI 后端过 `ipc::Channel` 推送。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +71,11 @@ pub enum AnalyzeEvent {
         size: u64,           // 文件的字节大小；目录为 0
         is_file: bool,
     },
+    /// 一批已发现的 entry。GUI 用它替代逐条 `Entry`：每次 `Channel::send` 都是一次跨进程
+    /// `webview.eval`，逐条推送会让消息条数与节点数同阶（`analyze ~` 可达百万节点），
+    /// 且慢消费方的背压会经 park 的有界结果 channel 传回 worker 拖慢遍历。
+    /// 批内顺序即发现顺序；消费方按路径键控插入，不依赖批边界与目录边界对齐。
+    EntryBatch { entries: Vec<AnalyzeEntry> },
     /// 进度统计快照（每 500 个 entry 发送一次）
     Progress {
         file_count: u64,
@@ -127,6 +143,46 @@ mod tests {
             let json = serde_json::to_string(&evt).unwrap();
             let _back: AnalyzeEvent = serde_json::from_str(&json).unwrap();
         }
+    }
+
+    /// `EntryBatch` 是 GUI 实际使用的推送形状，前端按 `{ EntryBatch: { entries: [...] } }`
+    /// 解构（`ipc.ts` 的 `AnalyzeEvent`）。这里断言**字段内容与嵌套形状**，而非仅「能反序列化」：
+    /// 上面那条循环只验证 round-trip 不报错，字段改名或批载荷被摊平都能照样通过。
+    #[test]
+    fn analyze_event_entry_batch_round_trip_preserves_shape_and_order() {
+        let evt = AnalyzeEvent::EntryBatch {
+            entries: vec![
+                AnalyzeEntry {
+                    name: "Movies".into(),
+                    path: PathBuf::from("/Users/x/Movies"),
+                    size: 0,
+                    is_file: false,
+                },
+                AnalyzeEntry {
+                    name: "x.mov".into(),
+                    path: PathBuf::from("/Users/x/Movies/x.mov"),
+                    size: 300 << 20,
+                    is_file: true,
+                },
+            ],
+        };
+        let json = serde_json::to_string(&evt).unwrap();
+        // 形状锚点：外部标签 + entries 数组 + 每项四字段（前端逐字依赖这些键名）。
+        assert!(json.contains("\"EntryBatch\""), "外部标签须为 EntryBatch: {json}");
+        assert!(json.contains("\"entries\""), "批载荷键须为 entries: {json}");
+        assert!(json.contains("\"is_file\""), "字段须是 snake_case is_file: {json}");
+
+        let back: AnalyzeEvent = serde_json::from_str(&json).unwrap();
+        let AnalyzeEvent::EntryBatch { entries } = back else {
+            panic!("round-trip 变体错误");
+        };
+        // 批内顺序即发现顺序，消费方的暂存回填依赖它保持稳定。
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "Movies");
+        assert!(!entries[0].is_file);
+        assert_eq!(entries[1].path, PathBuf::from("/Users/x/Movies/x.mov"));
+        assert_eq!(entries[1].size, 300 << 20);
+        assert!(entries[1].is_file);
     }
 
     /// `AnalyzeEvent::SkippedNoPermission` 是分析视图 FDA UX 的结构化信号（#23 分析入口对齐），

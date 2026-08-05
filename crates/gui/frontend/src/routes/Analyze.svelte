@@ -6,15 +6,17 @@
     classifyMarked,
     attributeNodes,
     deleteMarked,
-    cancelScan,
+    cancelAnalyze,
     openTrash,
     userHome,
     type DirNode,
     type PathSafety,
     type NodeAttribution,
+    type AnalyzeEntry,
   } from "../lib/ipc";
   import { analyzeCommand, formatBytes, dirSegments } from "../lib/format";
   import { ancestorPathsTo } from "../lib/navpath";
+  import { LiveTree } from "../lib/livetree";
   import { withViewTransition } from "../lib/transition";
   import { nextToast, dismissToast, type ToastState } from "../lib/toast";
   import Shell from "../lib/Shell.svelte";
@@ -30,20 +32,59 @@
   import type { Command } from "../lib/palette";
   import { registerRouteCommands } from "../lib/palette-registry.svelte";
 
-  type Phase = "idle" | "analyzing" | "ready" | "deleting";
+  /**
+   * `partial` 是被取消后的相位：半截树可浏览，但删除禁用。
+   *
+   * 取消时后端不 finalize、不写权威槽（`analyze.rs` 返回 `completed: false`），而
+   * `delete_marked` 从该槽收路径——第二轮以上分析被取消时槽里还留着**上一轮的树**，
+   * 在它上面 `collect_marked` 会真的删掉东西，删除范围与用户屏上所见不是一回事。
+   * 故取消须是一个独立相位，而不是 `ready` 加一个布尔标志：后者会让删除守卫读两个字段，
+   * 是护栏分散的开端（KTD6）。
+   */
+  type Phase = "idle" | "analyzing" | "partial" | "ready" | "deleting";
 
   let phase = $state<Phase>("idle");
-  let tree = $state<DirNode | null>(null);
+  /**
+   * 当前树。用 `$state.raw` 而非 `$state`：`analyze ~` 可达百万节点，`$state` 的深代理
+   * 成本随被触碰的节点数永久累积（`sources` Map 只增不减），全量遍历一层就把该层所有
+   * 子节点代理化。raw 不代理，更新靠下面的 `treeVersion` 信号（KTD2）。
+   */
+  let tree = $state.raw<DirNode | null>(null);
+  /**
+   * 树内容的变更信号。`$state.raw` 只在整体重新赋值时触发更新，而增量建树是原地改对象，
+   * 故派生量须显式读这个计数器才会重算。节流做在**信号侧**（rAF 里才 ++）——读侧的
+   * 惰性只保证「无人读时不算」，不等于按帧节流。
+   */
+  let treeVersion = $state(0);
+  /** analyzing 期的增量建树器；resolve/取消后置 null，使迟到的 rAF 提交成为 no-op。 */
+  let live: LiveTree | null = null;
+  /**
+   * 本轮分析的令牌。事件与 resolve 的 handler 首行校验它，上一轮的迟到批次成为 no-op。
+   *
+   * 后端已在取消后丢弃事件，但那只覆盖「取消之后才产生」的事件；已入队的批次与
+   * 前端侧的 rAF 回调仍需这道令牌（与 `slot.rs` 的代次守卫同一思路）。
+   */
+  let runId = 0;
   let navPaths = $state<string[]>([]); // 从根向下逐层的绝对路径（不含根）
-  let marked = $state<Map<string, number>>(new Map()); // path → size（用于确认清单）
+  /**
+   * 待删路径集合。**只存路径，不存 size**：live 态目录仍在增长，若存标记时刻的快照值，
+   * 汇总与确认框会系统性低报（标记时 200 MiB、实删 40 GB）。size 一律在用时从当前树重取
+   * （R8，与 TUI 在按 `x` 时才 `collect_marked` 取当下 size 同理）。
+   */
+  let marked = $state<Set<string>>(new Set());
   // 当前可见层的只读归因缓存（path → 归因）。进层时按可见节点一次性批量查询，逐层复用，
   // 不逐节点发 IPC；纯认知辅助，不参与标记/预选/删除授权（R5）。
   let attributionByPath = $state<Map<string, NodeAttribution>>(new Map());
+  // 归因请求代次。声明在此而非 effect 旁：`startAnalyze` 要在新轮次开始时递增它作废
+  // 上一轮挂起的响应，而 `let` 有 TDZ——声明晚于使用点会在运行时抛错。
+  let attributionRequestToken = 0;
   let expanded = $state<Set<string>>(new Set()); // 仅当前导航层；证据缓存由 keyed 行组件独占
   let initializedReviews = $state<Set<string>>(new Set()); // 首次展开后才挂载，折叠时保留证据缓存
   let fileCount = $state(0);
   let totalSize = $state(0);
   let error = $state<string | null>(null);
+  /** 前后端树对账不一致时的可见告警（KTD4 的 fail-closed 出口）。 */
+  let reconcileWarning = $state<string | null>(null);
   let skipped = $state<string[]>([]);
   let confirmItems = $state<ConfirmItem[] | null>(null);
   let deletingPath = $state("");
@@ -60,38 +101,72 @@
   let largeFilesReloadToken = $state(0);
 
   const analyzing = $derived(phase === "analyzing");
+  /** 是否可浏览层数据。取消后的半截树仍可看，只是不能删。 */
+  const browsable = $derived(
+    phase === "analyzing" || phase === "partial" || phase === "ready",
+  );
+  /**
+   * 后端 `last_analyze` 权威槽是否持有**本轮**的完整树。
+   *
+   * 一切读该槽的能力（大文件清单、删除）都以此为前提。analyzing 与 partial 期它是空的或
+   * 留着上一轮的树；`deleting` 期它仍是本轮的树，故清单必须继续挂载——删除期卸载会丢掉
+   * 展开态与已取的清单，删完回 ready 时组件重新挂载为折叠态。
+   * 做成派生量而非各处枚举相位：同一事实在两处枚举必然漂移。
+   */
+  const hasAuthoritativeTree = $derived(phase === "ready" || phase === "deleting");
+  /**
+   * 是否可发起删除。**单一判据**，被按钮、Cmd+K 命令与 `openConfirm` 的函数体守卫共同引用。
+   *
+   * 「哪些相位可删」这条事实会出现在多处（按钮 disabled、命令可见性、后端前置校验、e2e 断言、
+   * 文案），各处写一遍必然漂移——同一事实在 N 处表达就会在 N 处漂。删除的前提与清单同源：
+   * 权威槽须持有本轮树；再排除已在删除中的相位（R9/KTD7）。
+   */
+  const canDelete = $derived(
+    hasAuthoritativeTree && phase !== "deleting" && marked.size > 0,
+  );
 
   // ---- Cmd+K 命令面板路由动作命令（U4）。Analyze 是「浏览+逐项标记」模型：删除命令用
   // 「删除标记」而非「移入废纸篓」（R6 词汇一致）。openConfirm 先 classifyMarked 回查安全分级、
   // 失败保守归 Risky（fail-closed）——命令层引它即继承该保护，绝不绕过 ConfirmDelete（KTD3）。
   // enter/gotoTrail 需入参（哪个节点/哪层）→ 出范围（KTD5）。----
   const paletteCommands = $derived<Command[]>([
-    ...(phase === "idle" || phase === "ready"
+    ...(phase === "idle" || phase === "ready" || phase === "partial"
       ? [{ id: "analyze.start", title: phase === "idle" ? "分析主目录" : "重新分析", keywords: ["analyze", "scan", "fenxi", "saomiao"], run: startAnalyze }]
       : []),
     ...(phase === "analyzing"
       ? [{ id: "analyze.cancel", title: "取消", keywords: ["cancel", "quxiao"], run: cancel }]
       : []),
-    ...(phase === "ready" && marked.size > 0
+    // 与按钮共用 canDelete；真正的守卫在 openConfirm 函数体内，不靠这里的可见性。
+    ...(canDelete
       ? [{ id: "analyze.deleteMarked", title: "删除标记", keywords: ["delete", "marked", "shanchu", "biaoji"], run: openConfirm }]
       : []),
   ]);
   registerRouteCommands(() => paletteCommands);
 
-  // 当前所在节点：按 navPaths 从 tree 走下去（存储序，健壮于剪树后的引用变化）
+  /**
+   * 当前所在节点：按 navPaths 从 tree 走下去。
+   *
+   * 读 `treeVersion` 建立对增量变更的依赖——`tree` 是 `$state.raw`，原地插入不触发更新。
+   * 任一层解析不到即返回 `null`，**不回落到能到的最深层**：那与 `navpath.ts` 刻意选择的
+   * 「宁可失败不落错层」（KD7/KTD8）判据相反，而 live 态下中间层被剪除（跳过项撤销、
+   * finalize 换权威树）是真实会发生的，静默落到别的层会让用户以为屏上就是原来那处。
+   */
   const currentNode = $derived.by(() => {
+    treeVersion;
     if (!tree) return null;
     let node = tree;
     for (const p of navPaths) {
       const next = node.children.find((c) => c.path === p);
-      if (!next) break;
+      if (!next) return null;
       node = next;
     }
     return node;
   });
 
-  // 显示序：当前层按 size 降序（DESIGN.md §6.0 分析器行）
+  // 显示序：当前层按 size 降序（DESIGN.md §6.0 分析器行）。
+  // 唯一的显示序构造点，产出副本、不改动树——底层 children 恒为发现顺序。
   const sortedChildren = $derived.by(() => {
+    treeVersion;
     if (!currentNode) return [];
     return [...currentNode.children].sort((a, b) => b.size - a.size);
   });
@@ -99,17 +174,23 @@
     sortedChildren.length > 0 ? sortedChildren[0].size : 0,
   );
 
-  // 首屏主数字（R6）：扫描期取实时累加总量，就绪后定格为当前导航层总占用。
-  const headerAmount = $derived(
-    analyzing ? totalSize : (currentNode?.size ?? 0),
-  );
-  // move 5 空间地理分区（R4/R5）：分段横条呈现**当前层** top 消费者；扫描期无树→空段。
+  /**
+   * 首屏主数字：恒为**当前层**总占用。
+   *
+   * 曾是「扫描期取全局累加总量、就绪后取当前层」——一旦 analyzing 期开放下钻，那个分支
+   * 就会让 header 显示全局总量而面包屑显示本层大小，同屏两个互相矛盾的「占用」（R6）。
+   * 全局总量与文件数改由底部进度行承载。
+   */
+  const headerAmount = $derived(currentNode?.size ?? 0);
+  // move 5 空间地理分区（R4/R5）：分段横条呈现**当前层** top 消费者。analyzing 期同样呈现——
+  // 否则下钻后地理分区空白，与「边扫边可导航」矛盾。
   const levelSegments = $derived(
-    currentNode && !analyzing ? dirSegments(currentNode.children) : [],
+    currentNode ? dirSegments(currentNode.children) : [],
   );
 
   // 面包屑：根 + 每层 { name, paths }（点击回溯到该层）
   const trail = $derived.by(() => {
+    treeVersion;
     const out: { name: string; paths: string[] }[] = [];
     if (!tree) return out;
     out.push({ name: tree.name || tree.path, paths: [] });
@@ -125,9 +206,19 @@
     return out;
   });
 
-  const markedItems = $derived(
-    [...marked.entries()].map(([path, size]) => ({ path, size })),
-  );
+  /**
+   * 标记项及其**当下**大小。size 从当前树重取而非用标记时刻的快照（R8）。
+   *
+   * 读 `treeVersion` 以随增量变更重算；路径已不在树中（被跳过项撤销漏掉的残留）时以 0 计，
+   * 而不是沿用一个陈旧数字。
+   */
+  const markedItems = $derived.by(() => {
+    treeVersion;
+    return [...marked].map((path) => ({
+      path,
+      size: live?.nodeAt(path)?.size ?? sizeInTree(path) ?? 0,
+    }));
+  });
   const markedSize = $derived(markedItems.reduce((s, i) => s + i.size, 0));
 
   function setPhase(p: Phase) {
@@ -136,42 +227,227 @@
     });
   }
 
+  /** 按路径在给定树中查节点（权威树替换后 `live` 已为 null，标记汇总仍需读 size）。 */
+  function nodeInTree(root: DirNode | null, path: string): DirNode | null {
+    if (!root) return null;
+    if (root.path === path) return root;
+    const ancestors = ancestorPathsTo(root, path);
+    if (ancestors === null) return null;
+    let node = root;
+    for (const p of ancestors) {
+      const next = node.children.find((c) => c.path === p);
+      if (!next) return null;
+      node = next;
+    }
+    return node.children.find((c) => c.path === path) ?? null;
+  }
+
+  function pathInTree(root: DirNode | null, path: string): boolean {
+    return nodeInTree(root, path) !== null;
+  }
+
+  function sizeInTree(path: string): number | null {
+    return nodeInTree(tree, path)?.size ?? null;
+  }
+
+  /** rAF 批处理：待并入的 entry 批，攒到下一帧统一提交（KTD2）。 */
+  let rafId = 0;
+  let pendingBatches: AnalyzeEntry[][] = [];
+
+  /** 取消挂起的 rAF 并清空缓冲。resolve/取消/重新分析时必调，否则迟到的回调会覆写权威树。 */
+  function stopPendingCommits() {
+    if (rafId !== 0) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    pendingBatches = [];
+  }
+
+  /** 立即并入已排队的批次（不等 rAF）。返回是否真的并入了内容。 */
+  function flushPendingNow(id: number): boolean {
+    if (id !== runId || !live) return false;
+    if (pendingBatches.length === 0) return false;
+    const batches = pendingBatches;
+    pendingBatches = [];
+    if (rafId !== 0) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+    for (const batch of batches) live.integrateBatch(batch);
+    treeVersion += 1;
+    return true;
+  }
+
+  function commitPending(id: number) {
+    rafId = 0;
+    const batches = pendingBatches;
+    pendingBatches = [];
+    // 轮次与建树器守卫：resolve/取消后 `live` 已置 null、树已换成权威树，迟到的批次一律丢弃。
+    //
+    // 这里**不读 `phase`**：`setPhase` 走 `withViewTransition`，有 View Transitions API 时
+    // update 回调是异步执行的，而事件在 invoke 返回前同步投递——那一刻 phase 还是旧值，
+    // 拿它当守卫会把整轮批次全丢掉（首批 entry 永不上屏）。`live` 与 `runId` 是同步赋值的，
+    // 它们才是这道守卫的正确依据。
+    if (id !== runId || !live) return;
+    for (const batch of batches) live.integrateBatch(batch);
+    treeVersion += 1;
+  }
+
+  function scheduleCommit(id: number) {
+    if (rafId !== 0) return;
+    rafId = requestAnimationFrame(() => commitPending(id));
+  }
+
   async function startAnalyze() {
+    runId += 1;
+    const id = runId;
+    stopPendingCommits();
+    live = null;
     tree = null;
-    marked = new Map();
+    treeVersion += 1;
+    marked = new Set();
     // 换层三件套（含清落点高亮）走唯一入口：重新分析等于回到根层，若在这里手写重置就会
     // 漏掉 jumpedPath——上一轮的落点高亮会跨轮次残留，指向一个属于旧树的路径。
     goToLevel([]);
     fileCount = 0;
     totalSize = 0;
     error = null;
+    reconcileWarning = null;
     skipped = [];
+    // 归因缓存按轮次失效：行在 analyzing 期即渲染，而归因 effect 只在 ready 相位取数，
+    // 若不在这里清空，上一轮的分类标签会贴在本轮同名路径的行上（评审 #6）。同时递增
+    // token，使上一轮挂起的 attribute_nodes 响应回来后不再写入本轮缓存。
+    attributionByPath = new Map();
+    attributionRequestToken += 1;
     setPhase("analyzing");
     try {
       const root = await userHome();
-      // 后端 analyze 返回 finalize 后的完整树 + 扫描期 Progress 累加（增量树流式为后续版本）。
-      tree = await analyze(root, (e) => {
-        if (typeof e === "string") return; // "Finished"
-        if ("Progress" in e) {
+      // 根节点必须前端合成：两个遍历引擎都跳过根 entry 自身。
+      const building = new LiveTree(root);
+      live = building;
+      tree = building.root;
+      treeVersion += 1;
+
+      const outcome = await analyze(root, (e) => {
+        // 轮次守卫：上一轮的迟到事件不得写进本轮的树。
+        if (id !== runId) return;
+        if (typeof e === "string") {
+          // "Finished" 只表示遍历收尾，**不改相位**——权威树是否就位由 promise 决定
+          // （提交失败时 Finished 已发出而 promise 仍 reject，R11）。
+          return;
+        }
+        if ("EntryBatch" in e) {
+          pendingBatches.push(e.EntryBatch.entries);
+          scheduleCommit(id);
+        } else if ("Entry" in e) {
+          // 单条形状：后端目前只发批量，但事件类型三面共享，显式消费以免生产方改形状时静默丢数据。
+          pendingBatches.push([e.Entry]);
+          scheduleCommit(id);
+        } else if ("Progress" in e) {
           fileCount = e.Progress.file_count;
           totalSize = e.Progress.total_size;
+          // 先并入已排队批次再对账：后端在发 Progress 前已 flush 当前批，事件按 channel
+          // 顺序到达，故此刻两边覆盖同一批 entry，可以做严格恒等比较（评审 #1）。
+          flushPendingNow(id);
+          reconcile(building, e.Progress.file_count, e.Progress.total_size);
         } else if ("SkippedNoPermission" in e) {
-          skipped.push(e.SkippedNoPermission.path);
+          handleSkipped(building, e.SkippedNoPermission.path);
         }
       });
+
+      if (id !== runId) return; // 已被新一轮取代
+
+      if (!outcome.completed || !outcome.tree) {
+        // 取消：半截树留着可浏览，但删除禁用（权威槽无本轮树）。这里判的是**返回形状**，
+        // 不是错误文案——文案匹配会在任何措辞改动后把取消误判为错误（KTD11）。
+        //
+        // 先把已送达但还没跨帧提交的批次并进来再收尾：那些 entry 后端确实交付过，直接
+        // 丢弃会让 partial 树比实际扫描进度更残缺，连带抹掉用户在这些行上的标记（评审 #4）。
+        flushPendingNow(id);
+        stopPendingCommits();
+        live = null;
+        setPhase("partial");
+        return;
+      }
+      // 自然完成：权威树即将整体替换增量树，未提交批次无保留价值。
+      stopPendingCommits();
+      live = null;
+      adoptAuthoritativeTree(outcome.tree);
       setPhase("ready");
     } catch (err) {
-      // 取消后已有部分树则进 ready 展示；否则回 idle 并报错。
-      if (tree) setPhase("ready");
-      else {
-        error = String(err);
-        setPhase("idle");
+      if (id !== runId) return;
+      stopPendingCommits();
+      live = null;
+      // 真实失败（根不可读、线程异常、槽提交失败）：回 idle 并报错，不把半截树呈现为
+      // 「分析完成」。此前这里用 `if (tree)` 分流，流式后 tree 恒非空（根由前端合成），
+      // 那道分流会让根不可读显示成「分析完成 0 B」。
+      tree = null;
+      treeVersion += 1;
+      error = String(err);
+      setPhase("idle");
+    }
+  }
+
+  /**
+   * 用后端权威树替换增量树，并按它清洗标记集。
+   *
+   * 权威树是 `prune_skipped` 之后的版本，可能比增量树少一些路径（跳过项）。不在权威树中的
+   * 标记必须撤销，否则删除端 `collect_marked` 找不到它们、`Engine::clean(&[])` 静默无事发生。
+   * `navPaths` 保留不重置——GUI 用绝对路径做坐标，finalize 不会让它失效（R14）。
+   */
+  function adoptAuthoritativeTree(authoritative: DirNode) {
+    tree = authoritative;
+    treeVersion += 1;
+    const survivors = new Set<string>();
+    for (const path of marked) {
+      if (pathInTree(authoritative, path)) survivors.add(path);
+    }
+    if (survivors.size !== marked.size) marked = survivors;
+  }
+
+  /**
+   * 在线对账：前端增量树的根 size 与文件数须与 `Progress` 携带的后端权威值**恒等**。
+   *
+   * 两边都是同一批 entry 的整数和，不该有误差——设容差就等于承认批聚合丢了东西（KTD4）。
+   * 不等即 fail-closed 记一条可见告警，而不是静默保留一棵已知有偏差的树。
+   */
+  function reconcile(building: LiveTree, backendFiles: number, backendSize: number) {
+    if (reconcileWarning) return; // 已报过，不重复刷
+    // 严格恒等，双向都查：后端在发 Progress 前 flush 了当前批，调用方也已并入排队批次，
+    // 故此刻两边覆盖同一批 entry。只查「前端超过后端」会让**丢批**（前端偏小）永久静默，
+    // 而那正是批量推送最需要被发现的失效模式（评审 #1 / R15：不设容差）。
+    if (building.files !== backendFiles || building.root.size !== backendSize) {
+      reconcileWarning =
+        `实时树与后端统计不一致（本地 ${building.files} 个文件/${formatBytes(building.root.size)}，` +
+        `后端 ${backendFiles} 个文件/${formatBytes(backendSize)}）：将以扫描完成后的权威结果为准。`;
+    }
+  }
+
+  /**
+   * 权限不足的目录：从增量树摘除并撤销其标记（R10）。
+   *
+   * 时序缺口是本轮引入的：walker 先交付目录 entry、随后读取失败才发 skip，中间那个窗口里
+   * 用户能看到并标记一个即将被判 skipped 的不完整目录。后端 `prune_skipped` 在写权威槽前
+   * 会剪掉它，但前端若不同步撤销标记，用户会确认一次删除然后什么都没发生。
+   */
+  function handleSkipped(building: LiveTree, path: string) {
+    skipped = [...skipped, path];
+    const removed = building.markSkipped(path);
+    if (removed.length > 0) {
+      const next = new Set(marked);
+      let changed = false;
+      for (const gone of removed) {
+        if (next.delete(gone)) changed = true;
       }
+      if (changed) marked = next;
+      treeVersion += 1;
     }
   }
 
   function cancel() {
-    void cancelScan();
+    // cancelAnalyze 而非 cancelScan：后者对「最近启动的那个操作」置位，而 analyzing 期
+    // 任何命令都会顶掉那个槽，使这一下取消落到别人身上（KTD8/R16）。
+    void cancelAnalyze();
   }
 
   /**
@@ -189,8 +465,21 @@
     jumpedPath = jumped;
   }
 
+  /**
+   * 能否下钻。判据是「非文件」而**不是**「非文件且有子项」。
+   *
+   * live 态下「子项尚未到达」与「空目录」不可区分，用后者会让下钻箭头随批次闪烁出现与消失。
+   * 进入一个还没有子项的层由渲染侧显示「正在填充」（R5）。
+   *
+   * 单一判据，被 `enter()` 与行上的箭头按钮共同引用：这条事实分两处写就会漂——本轮
+   * 正是先改了 `enter()` 忘了模板，箭头一直是禁用的。
+   */
+  function canEnterNode(node: DirNode): boolean {
+    return !node.is_file;
+  }
+
   function enter(node: DirNode) {
-    if (node.is_file || node.children.length === 0) return;
+    if (!canEnterNode(node)) return;
     goToLevel([...navPaths, node.path]);
   }
 
@@ -241,15 +530,24 @@
     return `analyze-review-${encodeURIComponent(path)}`;
   }
 
+  /**
+   * 切换标记。只记路径——size 在用时从当前树重取（R8）。
+   *
+   * 标记不是导航动作，故不动 `navPaths`、不清 `jumpedPath`。标记后复核该路径仍在树中：
+   * 跳过项撤销与权威树替换都会让一个刚标记的路径悬空。
+   */
   function toggleMark(node: DirNode) {
-    const next = new Map(marked);
+    const next = new Set(marked);
     if (next.has(node.path)) next.delete(node.path);
-    else next.set(node.path, node.size);
+    else if (pathInTree(tree, node.path) || live?.nodeAt(node.path)) next.add(node.path);
     marked = next;
   }
 
   async function openConfirm() {
-    if (marked.size === 0) return;
+    // 守卫在**函数体内**，不靠按钮/命令的渲染条件：palette 注册的 Cmd+K 命令是第二个入口，
+    // 只在渲染层挡住一个入口，另一个就会漏（KTD7）。analyzing/partial 相位权威槽内没有
+    // 本轮树，删除会作用在陈旧树上——比失败更糟。
+    if (!canDelete) return;
     // 分析器项无规则元数据：打开确认弹窗前按路径回查安全分级与证据。未匹配规则的
     // 用户文档也会保守归为 Risky，避免任意路径绕过 type-to-confirm。
     const items = markedItems;
@@ -342,10 +640,11 @@
       const set = new Set(deleted);
       pruneTree(tree, set);
       tree = { ...tree }; // 触发依赖 currentNode/trail/segments 的重算
+      treeVersion += 1;
       // 删除祖先目录会连带移除其整棵子树；marked 里被独立标记的**后代**路径也随之失效，
       // 必须一并清出，否则残留陈旧标记（计数虚高、确认列表出现已不存在的路径）。
-      const nextMarked = new Map(marked);
-      for (const key of [...nextMarked.keys()]) {
+      const nextMarked = new Set(marked);
+      for (const key of [...nextMarked]) {
         if (wasDeleted(key, deleted)) {
           nextMarked.delete(key);
         }
@@ -397,9 +696,9 @@
   });
 
   // 当前层归因：ready 态下按可见节点批量查询一次，逐层复用（进层/回溯/剪树后 sortedChildren
-  // 变化即重取）。requestToken 防陈旧异步写入——层切换后旧 Promise 完成也不得污染新层缓存。
+  // 变化即重取）。requestToken 防陈旧异步写入——层切换后旧 Promise 完成也不得污染新层缓存
+  // （声明见文件顶部：`startAnalyze` 也要递增它作废跨轮次的挂起响应）。
   // 失败静默降级为空 Map（全部显示「未识别」）：归因只是认知辅助，绝不阻断浏览或删除。
-  let attributionRequestToken = 0;
   $effect(() => {
     if (phase !== "ready") return;
     const paths = sortedChildren.map((n) => n.path);
@@ -439,9 +738,13 @@
         segments={levelSegments}
         scanning={analyzing}
       />
-      <!-- 扫描期不在摘要区显示错误横幅：其高度变化会推动列表位移（防跳变）；错误在完成后呈现 -->
-      {#if error && !analyzing}<p class="error" role="alert">出错：{error}</p>{/if}
+      <!-- 对账告警：与 error 不同，它不阻断浏览，只声明「实时树有偏差、以完成后的权威结果为准」 -->
+      {#if reconcileWarning}<p class="warn" role="status">{reconcileWarning}</p>{/if}
     {/if}
+    <!-- 错误横幅在 idle 相位也须呈现：失败（根不可读、线程异常、槽提交失败）会把相位打回
+         idle，若它留在 `phase !== "idle"` 门内，用户看到的就是「什么都没发生」（R13）。
+         扫描期仍不显示——横幅的高度变化会推动列表位移（防跳变）。 -->
+    {#if error && !analyzing}<p class="error" role="alert">出错：{error}</p>{/if}
   {/snippet}
 
   {#snippet list()}
@@ -450,7 +753,8 @@
         分析主目录磁盘占用，按体积降序逐层导航，标记大项后可移入废纸篓。
       </p>
     {:else}
-      {#if trail.length > 0 && !analyzing}
+      <!-- 面包屑在 analyzing 期同样呈现：没有它，下钻就成了单向门（R4） -->
+      {#if trail.length > 0}
         <nav class="breadcrumb" aria-label="路径">
           {#each trail as crumb, i (crumb.name + i)}
             {#if i > 0}<span class="sep">/</span>{/if}
@@ -462,7 +766,17 @@
         </nav>
       {/if}
 
-      {#if analyzing}
+      {#if analyzing && sortedChildren.length === 0 && !currentNode}
+        <!-- 导航目标已不在树中（跳过项撤销/权威树替换剪掉了它）：诚实说明并给回根的出口，
+             而不是把用户留在一个空白层上（KD7/KTD8 的同一判据） -->
+        <p class="hint">
+          当前层已不在实时结果中，可能因权限不足被移除。<button
+            class="linklike"
+            onclick={() => goToLevel([])}>回到顶层</button
+          >
+        </p>
+      {:else if analyzing && sortedChildren.length === 0}
+        <!-- 「正在填充」而非「空目录」：live 态下两者不可区分，说成空目录是错误的确定性表述（R5） -->
         <ul class="rows" aria-hidden="true">
           {#each Array(SKELETON_ROWS) as _, i (i)}
             <li class="row skeleton-row">
@@ -473,6 +787,13 @@
             </li>
           {/each}
         </ul>
+        <p class="hint">正在填充这一层……</p>
+      {:else if !currentNode}
+        <p class="hint">
+          当前层已不在结果中。<button class="linklike" onclick={() => goToLevel([])}
+            >回到顶层</button
+          >
+        </p>
       {:else}
         {#if phase === "ready" && expanded.size > 0 && currentNode}
           {@const cliCommand = analyzeCommand(currentNode.path)}
@@ -487,7 +808,7 @@
           {#each sortedChildren as node (`${currentNode?.path}\0${node.path}`)}
             {@const isMarked = marked.has(node.path)}
             {@const isLarge = node.is_file && node.size >= LARGE_FILE}
-            {@const canEnter = !node.is_file && node.children.length > 0}
+            {@const canEnter = canEnterNode(node)}
             {@const isExpanded = expanded.has(node.path)}
             {@const panelId = reviewPanelId(node.path)}
             {@const isJumped = jumpedPath === node.path}
@@ -496,7 +817,7 @@
               class:marked={isMarked}
               class:jumped={isJumped}
               data-node-path={node.path}
-              animate:flip={{ duration: 200 }}
+              animate:flip={{ duration: analyzing ? 0 : 200 }}
             >
               <div class="row">
                 <label class="check">
@@ -549,14 +870,23 @@
             </li>
           {/each}
         </ul>
-        <LargeFiles
-          onJump={jumpToPath}
-          currentPath={jumpedPath}
-          reloadToken={largeFilesReloadToken}
-          {existsInTree}
-        />
-        <SkippedNoPermission {skipped} />
+        <!-- 大文件清单读后端 last_analyze 权威槽，故以 hasAuthoritativeTree 为门（KTD9）：
+             analyzing 与 partial 期该槽是空或上一轮的树，再被本轮半截树的 existsInTree 过滤，
+             得到的是一个语义上不存在的集合 -->
+        {#if hasAuthoritativeTree}
+          <LargeFiles
+            onJump={jumpToPath}
+            currentPath={jumpedPath}
+            reloadToken={largeFilesReloadToken}
+            {existsInTree}
+          />
+        {/if}
       {/if}
+      <!-- 权限跳过区提到层分支**之外**：它承载的是「哪些目录读不全」这条信息，与当前层有无
+           内容无关。放在 {:else} 分支内时，被跳过的目录一旦让所在层变空，提示就跟着消失——
+           恰好在用户最需要知道原因的那一刻。补偿要做在失效本身上，不是某一条渲染路径上。
+           analyzing 期即呈现：用户看到它就不会去标记那个不完整目录（R10 时序缺口的解药）。 -->
+      <SkippedNoPermission {skipped} />
     {/if}
   {/snippet}
 
@@ -567,10 +897,30 @@
       </div>
     {:else if phase === "analyzing"}
       <div class="scan-actions">
+        <!-- 全局总量与文件数在这里承载：header 已改为恒显示当前层，同屏不再有两个「占用」（R6） -->
         <span class="prog-text" aria-live="polite">
           分析中 · {fileCount} 个文件 · {formatBytes(totalSize)}
         </span>
+        {#if marked.size > 0}
+          <span class="marked-summary">
+            已标记 {marked.size} 项 · {formatBytes(markedSize)}
+          </span>
+        {/if}
         <button class="ghost-danger" onclick={cancel}>取消</button>
+      </div>
+    {:else if phase === "partial"}
+      <!-- 取消后：半截树可浏览、标记保留，但不能删——后端权威槽没有本轮树，在陈旧树上
+           collect_marked 会删掉与屏上所见不同的范围（KTD7）。重新分析是唯一出口 -->
+      <div class="btns">
+        <span class="prog-text">
+          已取消 · 结果不完整（{fileCount} 个文件）
+        </span>
+        {#if marked.size > 0}
+          <span class="marked-summary">
+            已标记 {marked.size} 项 · 需重新分析后才能删除
+          </span>
+        {/if}
+        <button class="primary" onclick={startAnalyze}>重新分析</button>
       </div>
     {:else if phase === "deleting"}
       <div class="scan-actions">
@@ -587,7 +937,7 @@
         <button onclick={startAnalyze}>重新分析</button>
         <button
           class="primary delete"
-          disabled={marked.size === 0}
+          disabled={!canDelete}
           onclick={openConfirm}
         >
           删除标记
@@ -629,6 +979,23 @@
     margin: var(--sp-2) 0 0;
     color: var(--state-danger);
     font-size: 0.85em;
+  }
+  /* 对账偏差：不是错误（浏览继续可用），故用 warning 而非 danger——红色只留给真实的
+     不可恢复风险（PRODUCT.md 设计原则 1：危险是稀缺信号） */
+  .warn {
+    margin: var(--sp-2) 0 0;
+    color: var(--state-warning);
+    font-size: 0.85em;
+  }
+  /* 行内出口按钮（回到顶层）：视觉上是链接，语义上仍是按钮 */
+  .linklike {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--accent);
+    font: inherit;
+    text-decoration: underline;
+    cursor: pointer;
   }
   .breadcrumb {
     display: flex;

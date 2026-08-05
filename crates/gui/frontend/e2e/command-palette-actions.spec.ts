@@ -6,10 +6,11 @@ import {
   scanResult,
   scanItem,
   cleanStream,
-  cleanReport,
+  cleanResponse,
   appInfo,
   dirNode,
   analyzeStream,
+  analyzeCompleted,
 } from "./support/fixtures";
 
 // 命令面板路由内动作命令 E2E（U5 / R1–R6）。
@@ -75,7 +76,7 @@ test("R2/R3 Clean：有选中时『移入废纸篓』命令执行 → 面板关�
   await installTauriMock(page, {
     ...defaultHandlers(),
     scan_clean: { events: scanStream(items), result: scanResult(items) },
-    clean: { events: cleanStream(paths, 8 * MB), result: cleanReport(paths, 4 * MB) },
+    clean: { events: cleanStream(paths, 8 * MB), result: cleanResponse(paths, 4 * MB) },
   });
   await page.goto("/");
   await expect(page.getByRole("button", { name: /移入废纸篓/ })).toBeVisible();
@@ -139,7 +140,7 @@ test("R6/R3 Analyze：删除命令用『删除标记』词汇；执行走 openCo
   });
   await installTauriMock(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(1, 100 * MB), result: tree },
+    analyze: { events: analyzeStream(1, 100 * MB), result: analyzeCompleted(tree) },
     classify_marked: { result: [] }, // 后端未回该路径 → openConfirm fallback 保守归 Risky（fail-closed）
   });
   await page.goto("/");
@@ -174,7 +175,7 @@ test("R2 Analyze：无标记时不出现『删除标记』命令", async ({ page
   });
   await installTauriMock(page, {
     ...defaultHandlers(),
-    analyze: { events: analyzeStream(1, 10 * MB), result: tree },
+    analyze: { events: analyzeStream(1, 10 * MB), result: analyzeCompleted(tree) },
   });
   await page.goto("/");
   await page.getByRole("navigation", { name: "功能切换" }).getByRole("button", { name: "分析", exact: true }).click();
@@ -192,7 +193,7 @@ test("R2 相位守卫（Clean cleaning）：清理进行中面板不暴露『移
     ...defaultHandlers(),
     scan_clean: { events: scanStream(items), result: scanResult(items) },
     // clean 悬挂不 resolve → 停在 cleaning 相位。
-    clean: { events: cleanStream(paths, 5 * MB), result: cleanReport(paths, 5 * MB), pending: true },
+    clean: { events: cleanStream(paths, 5 * MB), result: cleanResponse(paths, 5 * MB), pending: true },
   });
   await page.goto("/");
   await page.getByRole("button", { name: /移入废纸篓/ }).click(); // → cleaning
@@ -227,7 +228,7 @@ test("R3 安全契约（Clean 含 Risky）：面板『移入废纸篓』命令 �
   await installTauriMock(page, {
     ...defaultHandlers(),
     scan_clean: { events: scanStream(items), result: scanResult(items) },
-    clean: { events: cleanStream([safe.path, risky.path], 14 * MB), result: cleanReport([safe.path, risky.path], 7 * MB) },
+    clean: { events: cleanStream([safe.path, risky.path], 14 * MB), result: cleanResponse([safe.path, risky.path], 7 * MB) },
   });
   await page.goto("/");
 

@@ -5,7 +5,9 @@
  */
 import type {
   ProgressEvent,
+  AnalyzeEntry,
   AnalyzeEvent,
+  AnalyzeOutcome,
   ScanResult,
   ScanItem,
   CategoryGroup,
@@ -193,6 +195,33 @@ export function analyzeStream(fileCount: number, totalSize: number, skipped: str
   ];
 }
 
+/** 一条 analyze entry（批量流的构件）。 */
+export function analyzeEntry(
+  path: string,
+  size: number,
+  isFile = true,
+): AnalyzeEntry {
+  return { name: path.slice(path.lastIndexOf("/") + 1), path, size, is_file: isFile };
+}
+
+/** 一批 entry 事件。批量是后端的实际推送形状（逐条 Entry 是 TUI 的）。 */
+export function entryBatch(entries: AnalyzeEntry[]): AnalyzeEvent {
+  return { EntryBatch: { entries } };
+}
+
+/**
+ * `analyze` 的完成结果。取消用 `analyzeCancelled()`——两者在**形状**上可判别，
+ * 前端不匹配错误文案。
+ */
+export function analyzeCompleted(tree: DirNode): AnalyzeOutcome {
+  return { completed: true, tree };
+}
+
+/** `analyze` 的取消结果：无权威树，前端进 partial 相位。 */
+export function analyzeCancelled(): AnalyzeOutcome {
+  return { completed: false, tree: null };
+}
+
 // ---- FDA ----
 
 export function fdaAuthorized(): FdaStatus {
@@ -287,7 +316,12 @@ export function defaultHandlers(): Handlers {
     uninstall: { events: [], result: cleanReport([], 0) },
     // 原生目录选择器默认「取消」（resolve null）——选择成功的用例自行覆盖为目录路径。
     "plugin:dialog|open": { result: null },
-    analyze: { events: analyzeStream(0, 0), result: dirNode(FAKE_HOME, "tester", 0) },
+    analyze: {
+      events: analyzeStream(0, 0),
+      result: analyzeCompleted(dirNode(FAKE_HOME, "tester", 0)),
+    },
+    // 定向取消：默认报告「确有分析可取消」。
+    cancel_analyze: { result: true },
     classify_marked: { result: [] as PathSafety[] },
     // 归因默认空（全部「未识别」）：只读认知辅助，进入 ready 层即触发，不影响任何删除断言。
     attribute_nodes: { result: [] as NodeAttribution[] },
@@ -305,4 +339,4 @@ export function defaultHandlers(): Handlers {
 export { FAKE_HOME };
 // ScanItem 供各 spec 标注夹具工厂的返回类型（orphans.spec.ts 的 orphanItems() 即用它）。
 // 曾漏掉这行：e2e/ 当时不在 tsconfig include 里，故 pnpm check 看不到这处坏导入。
-export type { HandlerSpec, ScanItem };
+export type { HandlerSpec, Handlers, ScanItem };

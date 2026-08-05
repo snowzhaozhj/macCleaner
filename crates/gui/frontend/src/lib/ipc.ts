@@ -30,8 +30,17 @@ export type ProgressEvent =
   | { CleaningFile: { path: string } }
   | { CleaningDone: { freed: number; count: number; deleted_paths: string[] } };
 
+/** 一条 analyze entry。批量推送（EntryBatch）用它承载每一项。 */
+export type AnalyzeEntry = {
+  name: string;
+  path: string;
+  size: number;
+  is_file: boolean;
+};
+
 export type AnalyzeEvent =
   | { Entry: { name: string; path: string; size: number; is_file: boolean } }
+  | { EntryBatch: { entries: AnalyzeEntry[] } }
   | { Progress: { file_count: number; total_size: number } }
   | { SkippedNoPermission: { path: string } }
   | "Finished";
@@ -42,6 +51,16 @@ export type DirNode = {
   size: number;
   children: DirNode[];
   is_file: boolean;
+};
+
+/**
+ * `analyze` 的结构化结果。取消与失败在**形状**上可判别，前端不匹配错误文案：
+ * completed=false 表示被取消（tree 为 null、权威槽未写入、半截树不得据以删除），
+ * 真实失败才 reject。
+ */
+export type AnalyzeOutcome = {
+  completed: boolean;
+  tree: DirNode | null;
 };
 
 export type ScanItem = {
@@ -270,14 +289,28 @@ export function cancelScan(): Promise<void> {
   return invoke("cancel_scan");
 }
 
-/** 流式分析目录树。onEvent 收到 Entry/Progress/Finished，resolve 时返回 finalize 后的完整树。 */
+/**
+ * 流式分析目录树。onEvent 收到 EntryBatch/Progress/SkippedNoPermission/Finished。
+ * resolve 的 `AnalyzeOutcome` 是相位判定的**唯一**凭据：`Finished` 事件只表示遍历收尾，
+ * 不代表权威树已就位（提交失败时 Finished 已发出而 promise 仍 reject）。
+ */
 export function analyze(
   root: string,
   onEvent: (e: AnalyzeEvent) => void,
-): Promise<DirNode> {
+): Promise<AnalyzeOutcome> {
   const channel = new Channel<AnalyzeEvent>();
   channel.onmessage = onEvent;
-  return invoke<DirNode>("analyze", { root, onEvent: channel });
+  return invoke<AnalyzeOutcome>("analyze", { root, onEvent: channel });
+}
+
+/**
+ * 定向取消当前分析，返回是否确有分析可取消。
+ *
+ * 与 `cancelScan` 的区别是寻址：后者对「最近启动的那个操作」置位，而 analyzing 期任何命令
+ * 都会顶掉那个槽，使取消落到别人身上、analyze 反而取消不掉。分析中一律用本函数。
+ */
+export function cancelAnalyze(): Promise<boolean> {
+  return invoke<boolean>("cancel_analyze");
 }
 
 /** 一条标记路径的删除分级与证据（未知路径由后端保守归为 Risky）。 */
