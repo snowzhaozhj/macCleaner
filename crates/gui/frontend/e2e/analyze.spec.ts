@@ -1311,6 +1311,20 @@ test("事件门在门名不存在时抛错，不静默通过", async ({ page }) 
   await expect(releaseGate(page, "nonexistent")).rejects.toThrow(/Event gate is not waiting/);
 });
 
+test("同批驱动原语在门名或 deferred 不存在时抛错，不静默通过", async ({ page }) => {
+  // 与上一条同理，但覆盖 releaseGateThenDeferred 的**两道**入参校验。它是「取消保尾批」
+  // 那条测试唯一的施压装置（见 :1358），一旦某道校验退化成静默 no-op，那条测试会退回
+  // 假绿而没有任何信号——护栏之护栏因此必须覆盖两个参数，不能只测门。
+  await gotoAnalyzeLive(page);
+  await expect(releaseGateThenDeferred(page, "nonexistent", "run1")).rejects.toThrow(
+    /Event gate is not waiting/,
+  );
+  // 门存在但 deferred 不存在：门已被投递后才发现 deferred 缺失，仍须抛错而非吞掉。
+  await expect(releaseGateThenDeferred(page, "mid", "nonexistent")).rejects.toThrow(
+    /Deferred mock is not waiting/,
+  );
+});
+
 test("丢批时对账告警出现，且以恒等而非容差判定", async ({ page }) => {
   // R15/KTD4：Progress 是在线对账探针，判据是恒等。原实现只查「前端超过后端」，
   // 于是**丢批**（前端偏小）永久静默——而那正是批量推送最需要被发现的失效模式（评审 #1）。
