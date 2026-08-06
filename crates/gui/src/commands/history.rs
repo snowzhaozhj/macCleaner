@@ -14,6 +14,7 @@
 //! 故"可否放回"的判断不存在第二套实现；`list_history` 自己**不做任何文件系统探测**，
 //! 使打开历史面的成本与账本长度解耦。
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use mc_core::history::{self, HistoryEntry};
@@ -50,15 +51,15 @@ pub struct CategorySummary {
 }
 
 /// `list_history` 的返回体。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HistoryListing {
     /// 倒序（最新在前）的摘要，最多 `limit` 条。
     pub entries: Vec<HistorySummary>,
     /// **未截断**的真实条数。`total_matched > entries.len()` 即被截断，界面必须显式披露
     /// （照 `LargeFileReport` 的既有先例）。
     pub total_matched: usize,
-    /// 本次加载跳过的无法解析行数。`history::load` 只 warn 不告诉调用方，故在此自行计数——
-    /// 零核心改动，不为一个展示需求改 core 的读取契约。
+    /// 本次加载跳过的无法解析行数（由 `history::load_with_skipped` 与解析同源派生）。
+    /// 描述**整本账本**，不受 `limit` 截断影响。
     pub skipped_lines: usize,
     /// 账本文件路径，供界面标注数据来源（CLI `maccleaner history` 已有此先例）。
     pub ledger_path: String,
@@ -110,8 +111,13 @@ pub struct OverlappingRun {
 /// **不做任何文件系统探测**：即便某条的 `restorable` 全部指向已消失的落点，本函数也照常
 /// 正常返回。探测归 `probe_from_ledger`，故打开历史面的成本与账本长度成正比、与落点状态无关。
 fn list_from_ledger(ledger_path: &Path, limit: usize) -> HistoryListing {
-    let entries = history::load(ledger_path);
-    let skipped_lines = count_skipped_lines(ledger_path, entries.len());
+    // 一次读、一次解析，跳过数由**同一份内存内容**派生（`load_with_skipped`）。
+    // 曾经是读两遍：`load` 一遍，再自己读一遍数行推算差值。那不只是多一次 IO——
+    // 两次读发生在不同时刻，而账本是 CLI 以 `O_APPEND` 并发追加的文件，中间来一次
+    // `maccleaner clean`，行数差就凭空多出 1，界面于是对着一条完全合法的记录报
+    // 「有 1 行无法解析」。在一个承诺「不静默吞行」的功能里凭空造出一条坏行警告，
+    // 比省那次读重要得多（评审发现）。
+    let (entries, skipped_lines) = history::load_with_skipped(ledger_path);
     let total_matched = entries.len();
 
     // 倒序（最新在前）后取前 limit 条。账本按写入顺序即时间先后，故 rev 即倒序。
@@ -128,19 +134,6 @@ fn list_from_ledger(ledger_path: &Path, limit: usize) -> HistoryListing {
         skipped_lines,
         ledger_path: ledger_path.display().to_string(),
     }
-}
-
-/// 数出被 `history::load` 跳过的行数：非空行数 - 成功解析条数。
-///
-/// `load` 跳过坏行只 `warn!`，不告诉调用方跳了几行（旁路观测的合理设计）。为了让界面能如实
-/// 说"跳过了 N 行"而不是静默吞掉，这里再读一次文件数行——账本是本地小文件，多一次读远比
-/// 为一个展示需求改 core 的读取契约划算。
-fn count_skipped_lines(ledger_path: &Path, parsed: usize) -> usize {
-    let Ok(content) = std::fs::read_to_string(ledger_path) else {
-        return 0; // 文件不存在是首次使用的正常态，不是"跳过了行"。
-    };
-    let non_empty = content.lines().filter(|l| !l.trim().is_empty()).count();
-    non_empty.saturating_sub(parsed)
 }
 
 fn summarize(entry: &HistoryEntry) -> HistorySummary {
@@ -163,6 +156,47 @@ fn summarize(entry: &HistoryEntry) -> HistorySummary {
     }
 }
 
+/// 批量探测：一次读账本，服务整个可视窗口。
+///
+/// **存在的理由是账本解析次数，不是 IPC 往返次数。** 逐行各发一次 `probe_run` 时，每次都要
+/// `history::load` 整本账本并反序列化每条记录的**两份完整路径清单**——首屏 12 行即 12 次全量
+/// 解析，且 12 个 `spawn_blocking` 并发跑，峰值内存是账本体积的 12 倍而非 1 倍。按本模块头部
+/// 的估算（单条 5000 项约 1.34 MiB），这让「打开历史面恒定廉价」这个 KTD3 的目标从**体积**
+/// 一侧被架空——探测确实没进列表期（那一条是守住的），但账本被解析了 13 遍（评审发现）。
+///
+/// 单条 `probe_run` 保留：展开重探与撤销后重探是单行动作，为一行读一次账本是合理的。
+fn probe_many_from_ledger(ledger_path: &Path, run_ids: &[String]) -> Vec<ProbeEntry> {
+    let entries = history::load(ledger_path);
+    run_ids
+        .iter()
+        .map(|run_id| ProbeEntry {
+            run_id: run_id.clone(),
+            summary: probe_one(&entries, run_id),
+        })
+        .collect()
+}
+
+/// 在**已加载**的账本上探测一条。`probe_from_ledger` 与 `probe_many_from_ledger` 共用它，
+/// 使两条路径的判定逐字同源——批量版不是第二套实现。
+fn probe_one(entries: &[HistoryEntry], run_id: &str) -> ProbeSummary {
+    let Some(entry) = history::select_entry(entries, Some(run_id)) else {
+        return ProbeSummary::default();
+    };
+    if entry.restorable.is_empty() {
+        return ProbeSummary::default();
+    }
+    let report = restore::restore(&entry.restorable, true);
+    project_probe(&report, find_overlapping_later_runs(entries, entry))
+}
+
+/// 一条批量探测结果。带 `run_id` 是因为前端要按行对号入座——顺序契约之外再给一个显式锚点，
+/// 使前端不必依赖「返回顺序与请求顺序一致」这条隐含约定。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProbeEntry {
+    pub run_id: String,
+    pub summary: ProbeSummary,
+}
+
 /// 纯核心：按 `run_id` 精确命中账本条目，只读探测其可放回状态，投影成 `ProbeSummary`。
 ///
 /// **必须传 `Some(run_id)`**：`select_entry(.., None)` 取"全局最近含落点条目"，那是 CLI
@@ -171,16 +205,7 @@ fn summarize(entry: &HistoryEntry) -> HistorySummary {
 ///
 /// 未命中 / 无落点映射 → 全零摘要（不报错）：界面据此显示"无确定性落点记录"。
 fn probe_from_ledger(ledger_path: &Path, run_id: &str) -> ProbeSummary {
-    let entries = history::load(ledger_path);
-    let Some(entry) = history::select_entry(&entries, Some(run_id)) else {
-        return ProbeSummary::default();
-    };
-    if entry.restorable.is_empty() {
-        return ProbeSummary::default();
-    }
-
-    let report = restore::restore(&entry.restorable, true);
-    project_probe(&report, find_overlapping_later_runs(&entries, entry))
+    probe_one(&history::load(ledger_path), run_id)
 }
 
 /// 把 `RestoreReport` 投影成 `ProbeSummary`：五类计数 + 有上限的失败样例。
@@ -235,8 +260,6 @@ fn find_overlapping_later_runs(
     entries: &[HistoryEntry],
     target: &HistoryEntry,
 ) -> Vec<OverlappingRun> {
-    use std::collections::HashSet;
-
     let own: HashSet<&Path> = target
         .restorable
         .iter()
@@ -245,10 +268,13 @@ fn find_overlapping_later_runs(
 
     // 账本按写入顺序即时间先后，故"更晚"= 位于 target 之后的条目。用位置而非 timestamp 比较：
     // timestamp 只有秒精度，同秒内的两次清理用它分不出先后，而位置永远是确定的。
-    let own_index = entries
-        .iter()
-        .position(|e| e.run_id == target.run_id)
-        .unwrap_or(0);
+    //
+    // 查不到即 fail-closed 返回空：曾经是 `unwrap_or(0)`，那会从 index 1 起扫、把与 target
+    // 无关的条目报成"更晚的重叠"——在一个专门防止把话说过头的模块里凭空造出一条
+    // 「撤销本次会使更晚那次无法自动放回」的后果提示（评审发现）。
+    let Some(own_index) = entries.iter().position(|e| e.run_id == target.run_id) else {
+        return Vec::new();
+    };
 
     entries
         .iter()
@@ -288,6 +314,19 @@ pub async fn probe_run(run_id: String) -> Result<ProbeSummary, String> {
     })
     .await
     .map_err(|e| format!("探测线程异常: {e}"))
+}
+
+/// 批量只读探测一批 `run_id`（可视窗口）。**不移动任何文件**。
+///
+/// 与逐条调 `probe_run` 的差别只在账本被解析几次：这里一次，那里 N 次（见
+/// `probe_many_from_ledger` 的文档）。判定逻辑经 `probe_one` 与单条版共用。
+#[tauri::command]
+pub async fn probe_runs(run_ids: Vec<String>) -> Result<Vec<ProbeEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        probe_many_from_ledger(&history::default_path(), &run_ids)
+    })
+    .await
+    .map_err(|e| format!("批量探测线程异常: {e}"))
 }
 
 #[cfg(test)]
@@ -422,6 +461,39 @@ mod tests {
 
         assert_eq!(listing.entries.len(), 2, "有效记录照常返回");
         assert_eq!(listing.skipped_lines, 1, "如实告知跳过 1 行，不静默吞掉");
+    }
+
+    #[test]
+    fn list_does_not_invent_malformed_lines_on_a_clean_ledger() {
+        // 回归护栏：曾经用「非空行数 - 解析成功数」推算跳过数，而那要读第二遍文件。
+        // 两次读之间账本可能被 CLI 以 O_APPEND 追加（共享文件），行数差就凭空多出 1，
+        // 界面于是对着一条完全合法的记录报「有 1 行无法解析」——在一个承诺「不静默吞行」
+        // 的功能里造出假警告。现在计数与解析同源，这条差异在结构上不可能出现。
+        //
+        // 这里直接压不变量：一本全是好行的账本，跳过数必须恒为 0。
+        let dir = tempdir().unwrap();
+        let ledger = dir.path().join("history.jsonl");
+        write_ledger(
+            &ledger,
+            &[
+                entry("r1", HistoryCommand::Clean, 10, 1),
+                entry("r2", HistoryCommand::Purge, 20, 2),
+                entry("r3", HistoryCommand::Orphans, 30, 3),
+            ],
+        );
+
+        let listing = list_from_ledger(&ledger, 100);
+
+        assert_eq!(listing.entries.len(), 3);
+        assert_eq!(
+            listing.skipped_lines, 0,
+            "好账本不得报出坏行——假的数据完整性警告比没有警告更伤信任"
+        );
+        // 即便只取一条（limit 截断），跳过数仍描述整本账本、且仍为 0。
+        let truncated = list_from_ledger(&ledger, 1);
+        assert_eq!(truncated.entries.len(), 1);
+        assert_eq!(truncated.total_matched, 3);
+        assert_eq!(truncated.skipped_lines, 0, "截断不得影响坏行计数");
     }
 
     #[test]
@@ -820,6 +892,108 @@ mod tests {
             later.overlapping_later_runs.is_empty(),
             "最晚那条不应报告重叠——撤销它不会堵死任何更晚的清理"
         );
+    }
+
+    // ---- 批量探测（一次读账本服务整个窗口）----
+
+    #[test]
+    fn probe_many_matches_single_probe_for_every_run() {
+        // 批量版不是第二套实现：逐条结果必须与单条版逐字相同（两者共用 probe_one）。
+        let dir = tempdir().unwrap();
+        let trash = tempdir().unwrap();
+        let orig = tempdir().unwrap();
+        let ledger = dir.path().join("history.jsonl");
+        let a = restorable_entry("a", trash.path(), orig.path(), "a.txt");
+        let b = restorable_entry("b", trash.path(), orig.path(), "b.txt");
+        // 第三条无落点映射：批量版对它也须给全零摘要。
+        write_ledger(&ledger, &[a, b, entry("c", HistoryCommand::Clean, 1, 3)]);
+
+        let ids = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let batch = probe_many_from_ledger(&ledger, &ids);
+
+        assert_eq!(batch.len(), 3, "每个请求的 run_id 都要有结果");
+        for (i, id) in ids.iter().enumerate() {
+            assert_eq!(&batch[i].run_id, id, "结果顺序与请求顺序一致");
+            assert_eq!(
+                batch[i].summary,
+                probe_from_ledger(&ledger, id),
+                "批量与单条对同一 run_id 必须给出完全相同的摘要"
+            );
+        }
+        assert_eq!(batch[0].summary.restored, 1);
+        assert_eq!(batch[2].summary, ProbeSummary::default(), "无落点条目给全零");
+    }
+
+    #[test]
+    fn probe_many_handles_unknown_ids_and_empty_request() {
+        let dir = tempdir().unwrap();
+        let trash = tempdir().unwrap();
+        let orig = tempdir().unwrap();
+        let ledger = dir.path().join("history.jsonl");
+        write_ledger(
+            &ledger,
+            &[restorable_entry("known", trash.path(), orig.path(), "a.txt")],
+        );
+
+        let batch = probe_many_from_ledger(
+            &ledger,
+            &["known".to_string(), "ghost".to_string()],
+        );
+        assert_eq!(batch.len(), 2, "未命中的 id 也要占位，前端才能按行对号");
+        assert_eq!(batch[0].summary.restored, 1);
+        assert_eq!(batch[1].summary, ProbeSummary::default(), "未命中给全零，不 panic");
+
+        assert!(probe_many_from_ledger(&ledger, &[]).is_empty(), "空请求给空结果");
+    }
+
+    #[test]
+    fn probe_many_changes_nothing_on_disk() {
+        // 与单条版同一条安全底座：批量探测也绝不动文件。
+        let dir = tempdir().unwrap();
+        let trash = tempdir().unwrap();
+        let orig = tempdir().unwrap();
+        let ledger = dir.path().join("history.jsonl");
+        let e = restorable_entry("r1", trash.path(), orig.path(), "a.txt");
+        write_ledger(&ledger, std::slice::from_ref(&e));
+        let trashed = &e.restorable[0].trashed_to;
+        let ino_before = fs::symlink_metadata(trashed).unwrap().ino();
+
+        let batch = probe_many_from_ledger(&ledger, &["r1".to_string()]);
+        assert_eq!(batch[0].summary.restored, 1, "前提：这是可放回的探测");
+
+        assert!(trashed.exists(), "落点必须原封不动");
+        assert_eq!(fs::symlink_metadata(trashed).unwrap().ino(), ino_before);
+        assert!(!e.restorable[0].original.exists(), "不得在原址创建任何东西");
+    }
+
+    #[test]
+    fn probe_many_serialization_carries_no_path_lists() {
+        // 批量版同样受 KTD3 的探测侧边界约束——多一条命令不等于多一个后门。
+        let dir = tempdir().unwrap();
+        let trash = tempdir().unwrap();
+        let orig = tempdir().unwrap();
+        let ledger = dir.path().join("history.jsonl");
+        let mut e = entry("r1", HistoryCommand::Clean, 30, 1);
+        e.restorable = (0..30)
+            .map(|i| {
+                let name = format!("batch-secret-{i}.txt");
+                let trashed_to = trash.path().join(&name);
+                fs::write(&trashed_to, "x").unwrap();
+                RestoreEntry {
+                    original: orig.path().join(&name),
+                    trashed_ino: fs::symlink_metadata(&trashed_to).unwrap().ino(),
+                    trashed_to,
+                }
+            })
+            .collect();
+        write_ledger(&ledger, std::slice::from_ref(&e));
+
+        let batch = probe_many_from_ledger(&ledger, &["r1".to_string()]);
+        let json = serde_json::to_string(&batch).unwrap();
+
+        assert!(!json.contains("batch-secret-"), "批量返回体不得含路径: {json}");
+        assert!(!json.contains("trashed_to"), "落点路径一律不出 IPC: {json}");
+        assert!(json.contains("\"restored\":30"), "计数须如实: {json}");
     }
 
     #[test]

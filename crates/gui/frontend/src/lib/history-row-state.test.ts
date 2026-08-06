@@ -85,6 +85,33 @@ describe("rowState", () => {
     expect(s).toEqual({ kind: "gone" });
   });
 
+  it("窗口内尚无结果 → probing；窗口外 → unknown（两者必须可分）", () => {
+    // 曾经模板自己读 in-flight 标志来补"探测中"这一档，于是 unknown 且非 in-flight 的行
+    // 从 {#if} 链尾漏出去、状态格渲染成**空白**——第 13 行起全是空白（评审发现）。
+    expect(rowState(entry(3), null, null, true)).toEqual({ kind: "probing" });
+    expect(rowState(entry(3), null, null, false)).toEqual({ kind: "unknown" });
+    expect(canUndo(rowState(entry(3), null, null, true))).toBe(false);
+  });
+
+  it("逐项探测 failed → probe-error，不说成「已无法放回」", () => {
+    // 与 IPC 失败同一条诚实约束：探测失败意味着"没能判断成"，不是"判断出没了"。
+    // 落进 gone 就是把一个没验证过的结论说给用户。
+    const s = rowState(entry(5), probe({ failed: 5, total_probed: 5 }));
+    expect(s.kind).toBe("probe-error");
+    if (s.kind === "probe-error") {
+      expect(s.message).toContain("5 项");
+      expect(s.message).toContain("无法判断");
+      // 极性锚点：不得出现"已无法放回"这个断言性表述。
+      expect(s.message).not.toContain("已无法放回");
+    }
+    expect(canUndo(s)).toBe(false);
+  });
+
+  it("可放回优先于逐项失败（部分失败不该挡住能拿回来的项）", () => {
+    const s = rowState(entry(5), probe({ restored: 3, failed: 2, total_probed: 5 }));
+    expect(s).toEqual({ kind: "restorable", count: 3 });
+  });
+
   it("探测失败 → probe-error，不静默降级成 gone 或 unknown", () => {
     // 把探测失败说成"已无法放回"是在陈述一个没验证过的事实。
     const s = rowState(entry(3), null, "IPC 失败");

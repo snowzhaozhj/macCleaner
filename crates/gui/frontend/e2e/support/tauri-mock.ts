@@ -25,6 +25,7 @@ import type {
   CleanResponse,
   FdaStatus,
   HistoryListing,
+  ProbeEntry,
   LargeFileReport,
   NodeAttribution,
   PathSafety,
@@ -63,6 +64,7 @@ type CommandResultMap = {
   reveal_in_finder: void | null;
   list_history: HistoryListing;
   probe_run: ProbeSummary;
+  probe_runs: ProbeEntry[];
   "plugin:dialog|open": string | null;
   "plugin:path|resolve_directory": string;
 };

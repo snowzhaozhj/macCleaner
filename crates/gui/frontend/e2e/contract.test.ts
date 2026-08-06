@@ -125,6 +125,7 @@ describe("IPC 契约守卫（R4）", () => {
     "reveal_in_finder",
     "list_history",
     "probe_run",
+    "probe_runs",
   ];
 
   it("Rust 注册表与预期命令清单完全一致（无缺失、无多余、无重复）", () => {

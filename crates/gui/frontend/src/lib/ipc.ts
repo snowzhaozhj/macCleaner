@@ -206,6 +206,30 @@ export function failedOutcomes(report: RestoreReport): RestoreOutcome[] {
 }
 
 /**
+ * 逐项跳过原因的文案。**每个消费面都必须逐项显示它。**
+ *
+ * `skippedOutcomes` 刻意把三种状态并成一档（它们都属"原文件未受影响"），但
+ * `already_at_original`（东西回来了）与 `skipped_trash_missing`（东西没了）在物理上相反。
+ * 只列路径不列原因，这两者在界面上就长得一模一样——正是本轮所有工作要分开的那两句话。
+ *
+ * 提到共享模块是因为它曾内联在 `CleanReceipt` 里、且两侧都无测试；Rust 那边的孪生
+ * （`cli/src/commands/undo.rs` 的 `skip_reason`）早就为此拆成了纯函数并带极性断言。
+ */
+export function skipLabel(status: RestoreStatus): string {
+  switch (status) {
+    case "skipped_target_occupied":
+      return "原位置已被占用（原文件未受影响）";
+    case "already_at_original":
+      return "已放回原处";
+    case "skipped_trash_missing":
+      return "废纸篓中已无此项";
+    default:
+      // 不假称"已安全跳过"：状态无法识别时如实说不知道（对齐 countRestore 的 unknown 口径）。
+      return "状态无法识别";
+  }
+}
+
+/**
  * 已安装应用信息。字段用 snake_case——mc-core 的 AppInfo 无 #[serde(rename_all)]，
  * Tauri 返回即 snake_case（与本文件其它返回体一致）。写成 bundleId 会运行时 undefined、
  * 导致每个应用都落入「未能解析残留」分支，核心功能静默失效。
@@ -520,6 +544,23 @@ export function listHistory(limit: number): Promise<HistoryListing> {
  */
 export function probeRun(runId: string): Promise<ProbeSummary> {
   return invoke<ProbeSummary>("probe_run", { runId });
+}
+
+/** 一条批量探测结果（带 `run_id` 锚点，前端按行对号入座，不依赖返回顺序）。 */
+export type ProbeEntry = {
+  run_id: string;
+  summary: ProbeSummary;
+};
+
+/**
+ * 批量只读探测一批 `run_id`（可视窗口）。**不移动任何文件**。
+ *
+ * 与逐行各发一次 `probeRun` 的差别在**账本被解析几次**：这里一次，那里 N 次——每次都要
+ * 反序列化每条记录的两份完整路径清单，首屏 12 行即 12 次全量解析且并发跑，峰值内存是
+ * 账本体积的 12 倍。判定逻辑与单条版在后端共用同一个函数，不是第二套实现。
+ */
+export function probeRuns(runIds: string[]): Promise<ProbeEntry[]> {
+  return invoke<ProbeEntry[]>("probe_runs", { runIds });
 }
 
 /**

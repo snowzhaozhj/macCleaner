@@ -16,7 +16,13 @@
    * 能观测的就别缓存——缓存会带来失效时机与跨会话两个新问题，而物理事实本来就跨界面一致。
    */
   import { onMount } from "svelte";
-  import { listHistory, openTrash, type HistoryListing } from "../lib/ipc";
+  import {
+    listHistory,
+    openTrash,
+    probeRuns,
+    type HistoryListing,
+    type ProbeSummary,
+  } from "../lib/ipc";
   import { formatBytes } from "../lib/format";
   import { relativeTime } from "../lib/relative-time";
   import { withViewTransition } from "../lib/transition";
@@ -29,7 +35,7 @@
   const LIMIT = 100;
 
   /**
-   * 绘制后自动探测的行数上限（KTD3 的并发上限）。
+   * 绘制后自动探测的行数上限（KTD3 的成本上限）。
    *
    * 探测成本 = 每个 `restorable` 项 1–2 次 `symlink_metadata`。让它与**用户实际在看的条数**
    * 成正比、而非与账本长度成正比：故只对最前面这些行自动探测，其余靠展开按需触发。
@@ -47,6 +53,15 @@
   let loadedAt = $state(0);
 
   const entries = $derived(listing?.entries ?? []);
+  /**
+   * 可视行的探测结果，按 `run_id` 索引。
+   *
+   * **一次 IPC 服务整个窗口**：逐行各发一次 `probe_run` 会让后端把整本账本解析 N 遍
+   * （每次都反序列化每条记录的两份完整路径清单），首屏 12 行即 12 次全量解析且并发跑，
+   * 峰值内存是账本体积的 12 倍——「打开历史面恒定廉价」这个目标会从**体积**一侧被架空
+   * （探测没进列表期那一条是守住的，但账本被解析了 13 遍）。展开某行仍走单条 `probeRun` 重探。
+   */
+  let windowProbes = $state<Record<string, ProbeSummary>>({});
   const truncated = $derived(
     listing !== null && listing.total_matched > listing.entries.length,
   );
@@ -71,10 +86,30 @@
       const result = await listHistory(LIMIT);
       listing = result;
       loadedAt = Date.now() / 1000;
+      windowProbes = {};
       setPhase(result.entries.length === 0 ? "empty" : "ready");
+      // 首屏渲染已完成（相位已切 ready），探测在其后异步补上——不阻塞首屏（KTD3）。
+      void probeVisibleWindow(result.entries.slice(0, AUTO_PROBE_ROWS));
     } catch (e) {
       error = String(e);
       setPhase("error");
+    }
+  }
+
+  /**
+   * 批量探测可视窗口。失败**静默降级**为"未探测"：展开该行会单独重探并如实报错，
+   * 故此处不把一次批量失败升级成整屏错误横幅（列表本身的账本事实仍然成立）。
+   */
+  async function probeVisibleWindow(rows: HistoryListing["entries"]) {
+    const ids = rows.filter((e) => e.restorable_total > 0).map((e) => e.run_id);
+    if (ids.length === 0) return;
+    try {
+      const results = await probeRuns(ids);
+      const next: Record<string, ProbeSummary> = {};
+      for (const r of results) next[r.run_id] = r.summary;
+      windowProbes = next;
+    } catch (e) {
+      console.warn("批量探测失败，各行可展开后单独重探：", e);
     }
   }
 
@@ -153,7 +188,8 @@
             {entry}
             now={loadedAt}
             {onOpenTrash}
-            autoProbe={i < AUTO_PROBE_ROWS}
+            initialProbe={windowProbes[entry.run_id] ?? null}
+            inWindow={i < AUTO_PROBE_ROWS}
           />
         {/each}
       </ul>

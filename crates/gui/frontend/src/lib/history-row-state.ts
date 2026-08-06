@@ -18,15 +18,22 @@ import type { HistorySummary, ProbeSummary } from "./ipc";
 export type RowState =
   /** 账本无落点映射：一定无法自动放回。无需探测。 */
   | { kind: "no-mapping" }
-  /** 尚未探测 / 探测在途：不作任何结论。 */
+  /** 尚未探测（超出可视行自动探测范围，展开即探）。不作任何结论。 */
   | { kind: "unknown" }
+  /** 探测在途。 */
+  | { kind: "probing" }
   /** 探测到仍可放回 N 项。 */
   | { kind: "restorable"; count: number }
   /** 已被证明回到原处（inode 身份比对）。 */
   | { kind: "already-restored"; count: number }
   /** 落点已不在废纸篓且证明不了已放回：确已无法自动放回。 */
   | { kind: "gone" }
-  /** 探测本身失败。 */
+  /**
+   * 探测本身失败（IPC 异常，或逐项探测报了 `failed`）。
+   *
+   * 与 `gone` 分开是同一条诚实约束的另一面：把探测失败说成「已无法放回」，是在陈述一个
+   * **没验证过**的事实。逐项 `failed` 同理——它意味着"没能判断成"，不是"判断出没了"。
+   */
   | { kind: "probe-error"; message: string };
 
 /**
@@ -34,18 +41,30 @@ export type RowState =
  *
  * **不得由 `restorable_total > 0` 直接断言可撤销**（R9）：账本里的映射对已清空的废纸篓恒为真。
  * 故除了 `=== 0` 这个可证伪的否定判断，一切「能否放回」都必须等探测。
+ *
+ * `probing` 显式入参而非留给模板判断：本模块声称是「界面会对用户说什么」的唯一决定点，
+ * 若模板还得自己读一个 in-flight 标志来补一档，这个声称就是假的——而那正是超出自动探测
+ * 范围的行会渲染成**空白**的原因（`unknown` 且 `probing === false` 从模板的 `{#if}` 链尾漏出去）。
  */
 export function rowState(
   entry: HistorySummary,
   probe: ProbeSummary | null,
   probeError: string | null = null,
+  probing = false,
 ): RowState {
   if (entry.restorable_total === 0) return { kind: "no-mapping" };
   if (probeError !== null) return { kind: "probe-error", message: probeError };
-  if (probe === null) return { kind: "unknown" };
+  if (probe === null) return probing ? { kind: "probing" } : { kind: "unknown" };
   if (probe.restored > 0) return { kind: "restorable", count: probe.restored };
   if (probe.already_at_original > 0) {
     return { kind: "already-restored", count: probe.already_at_original };
+  }
+  // 逐项探测失败：没能判断成，而不是判断出"没了"。绝不落进 gone 那句断言。
+  if (probe.failed > 0) {
+    return {
+      kind: "probe-error",
+      message: `${probe.failed} 项探测失败，无法判断是否还能放回`,
+    };
   }
   return { kind: "gone" };
 }

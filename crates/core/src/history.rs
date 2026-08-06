@@ -246,26 +246,43 @@ pub fn record_run_at(
 /// 文件不存在返回空 Vec（首次使用的正常态，非错误）。
 #[must_use]
 pub fn load(path: &Path) -> Vec<HistoryEntry> {
+    load_with_skipped(path).0
+}
+
+/// `load` 的带统计版本：同时返回被跳过的坏行数。
+///
+/// 存在的理由是**一致性**，不只是省一次读：调用方若自己再读一遍文件数行来推算跳过数，
+/// 两次读发生在不同时刻，而账本是 CLI 以 `O_APPEND` 并发追加的文件——中间来一次
+/// `maccleaner clean`，行数差就会凭空多出 1，界面于是对着一条完全合法的记录报
+/// 「有 1 行无法解析」。同一份内存内容派生出的计数不可能与自己不一致。
+///
+/// 空行不计入跳过数（它们不是坏行，是 JSONL 的正常留白）。
+#[must_use]
+pub fn load_with_skipped(path: &Path) -> (Vec<HistoryEntry>, usize) {
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
         Err(e) => {
             if e.kind() != std::io::ErrorKind::NotFound {
                 log::warn!("读取清理账本失败 {path:?}: {e:?}");
             }
-            return Vec::new();
+            return (Vec::new(), 0);
         }
     };
     let mut entries = Vec::new();
+    let mut skipped = 0usize;
     for line in content.lines() {
         if line.trim().is_empty() {
             continue;
         }
         match serde_json::from_str::<HistoryEntry>(line) {
             Ok(entry) => entries.push(entry),
-            Err(e) => log::warn!("跳过无法解析的账本行: {e}"),
+            Err(e) => {
+                skipped += 1;
+                log::warn!("跳过无法解析的账本行: {e}");
+            }
         }
     }
-    entries
+    (entries, skipped)
 }
 
 fn now_unix_secs() -> u64 {
@@ -364,6 +381,38 @@ mod tests {
 
         let loaded = load(&path);
         assert_eq!(loaded.len(), 2, "坏行/空行应跳过，保留 2 条有效记录");
+
+        // 带统计版本：同一份内容派生出的计数——坏行计 1，空行不计。
+        let (entries, skipped) = load_with_skipped(&path);
+        assert_eq!(entries.len(), 2, "两个版本的解析结果必须一致");
+        assert_eq!(skipped, 1, "只有真正的坏行计入跳过数，空行是 JSONL 的正常留白");
+    }
+
+    #[test]
+    fn load_with_skipped_reports_zero_for_clean_and_missing_ledger() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let good = serde_json::to_string(&HistoryEntry {
+            run_id: "ok".into(),
+            timestamp: 5,
+            command: HistoryCommand::Clean,
+            freed: 1,
+            count: 1,
+            categories: vec![],
+            deleted_paths: vec![],
+            restorable: vec![],
+        })
+        .unwrap();
+        std::fs::write(&path, format!("{good}\n\n")).unwrap();
+
+        let (entries, skipped) = load_with_skipped(&path);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(skipped, 0, "无坏行不得虚报——否则界面会对着好账本报警");
+
+        // 文件不存在是首次使用的正常态，不是「跳过了行」。
+        let (empty, none_skipped) = load_with_skipped(&dir.path().join("nope.jsonl"));
+        assert!(empty.is_empty());
+        assert_eq!(none_skipped, 0);
     }
 
     #[test]

@@ -16,6 +16,7 @@ import type {
   CleanResponse,
   HistoryListing,
   HistorySummary,
+  ProbeEntry,
   OverlappingRun,
   ProbeFailure,
   ProbeSummary,
@@ -265,6 +266,19 @@ export function emptyProbeSummary(): ProbeSummary {
   return probeSummary();
 }
 
+/**
+ * 批量探测结果：把「run_id → 摘要」映射成后端的 `ProbeEntry[]` 形状。
+ * 未列出的 run_id 不出现在结果里（后端对未命中回全零摘要，此处由调用方显式给）。
+ */
+export function probeEntries(byRunId: Record<string, ProbeSummary>): ProbeEntry[] {
+  return Object.entries(byRunId).map(([run_id, summary]) => ({ run_id, summary }));
+}
+
+/** 所有传入 run_id 共用同一份摘要的批量结果（多数用例只关心"窗口都探到了什么"）。 */
+export function probeEntriesAll(runIds: string[], summary: ProbeSummary): ProbeEntry[] {
+  return runIds.map((run_id) => ({ run_id, summary }));
+}
+
 // ---- Uninstall 应用 ----
 
 /** 构造一条已安装应用信息（move 7 第二段 / plan 021）。 */
@@ -444,6 +458,7 @@ export function defaultHandlers(): Handlers {
     // 故与 undo 同源地给一个空默认（mock 对未注册命令直接 throw，见 tauri-mock.ts）。
     list_history: { result: historyListing([]) },
     probe_run: { result: emptyProbeSummary() },
+    probe_runs: { result: [] as ProbeEntry[] },
     "plugin:path|resolve_directory": { result: FAKE_HOME },
   };
 }

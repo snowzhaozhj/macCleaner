@@ -6,6 +6,7 @@ import {
   defaultHandlers,
   historyListing,
   historySummary,
+  probeEntriesAll,
   probeSummary,
   restoreReport,
   scanItem,
@@ -32,9 +33,43 @@ async function gotoHistory(page: Page) {
   await page.getByRole("button", { name: "历史", exact: true }).click();
 }
 
-function historyHandlers(over: Partial<Handlers> = {}): Handlers {
-  return { ...defaultHandlers(), ...over };
+/**
+ * 组装 handlers。若用例给了 `probe_run` 的单一 `result` 而未显式给 `probe_runs`，
+ * 自动按同一摘要合成批量结果：首屏由 `probe_runs` 填充、展开走单条 `probe_run`，
+ * 两条路径喂同一份事实，用例才不必为这个内部拆分逐个改写。
+ *
+ * `windowRunIds` 省略时用 `WINDOW_IDS`（本文件各夹具用到的全部 run_id）——多给无害，
+ * 因为前端只取自己请求的那些行。
+ */
+function historyHandlers(
+  over: Partial<Handlers> = {},
+  windowRunIds: string[] = WINDOW_IDS,
+): Handlers {
+  const base = { ...defaultHandlers(), ...over };
+  const single = over.probe_run;
+  if (!over.probe_runs && single && "result" in single && single.result) {
+    base.probe_runs = { result: probeEntriesAll(windowRunIds, single.result) };
+  }
+  return base;
 }
+
+/** 本文件各夹具会用到的 run_id 全集，供批量探测结果覆盖首屏窗口。 */
+const WINDOW_IDS = [
+  "run-newest",
+  "run-middle",
+  "run-oldest",
+  "run-1",
+  "run-target",
+  "run-earlier",
+  "run-undone",
+  "has-map",
+  "no-map",
+  "no-mapping",
+  "row-a",
+  "row-b",
+  "a",
+  "b",
+];
 
 /** 三条记录：2 clean + 1 purge，时间递增（账本按写入顺序，故最后一条最新）。 */
 function threeEntries() {
@@ -265,27 +300,19 @@ test("R6/AE4 无落点映射的记录陈述可证事实，不承诺废纸篓里�
   await expect(row).not.toContainText("到废纸篓恢复");
 });
 
-test("KTD3 首屏渲染不阻塞于探测：probe_run 全部悬挂时列表静态字段已完整渲染", async ({ page }) => {
-  // 锁「不阻塞」而非「不发」——后者锁的是实现手段，会挡住"可视行异步探测"这个正确做法。
-  //
-  // 每行的探测各给一个独立 deferred id：mock 对同 id 的第二次调用会抛
-  // "Duplicate deferred id"，那样测到的就是 mock 的限制而非产品行为。
-  await installTauriMock(
-    page,
-    historyHandlers({
-      list_history: { result: historyListing(threeEntries()) },
-      probe_run: {
-        sequence: [
-          { deferred: "probe-hang-1", result: probeSummary({ restored: 5 }) },
-          { deferred: "probe-hang-2", result: probeSummary({ restored: 5 }) },
-          { deferred: "probe-hang-3", result: probeSummary({ restored: 5 }) },
-        ],
-      },
-    }),
-  );
+test("KTD3 首屏渲染不阻塞于探测：批量探测悬挂时列表静态字段已完整渲染", async ({ page }) => {
+  // 锁「不阻塞」而非「不发」——后者锁的是实现手段，会挡住"可视窗口异步探测"这个正确做法。
+  await installTauriMock(page, {
+    ...defaultHandlers(),
+    list_history: { result: historyListing(threeEntries()) },
+    probe_runs: {
+      deferred: "window-probe-hang",
+      result: probeEntriesAll(WINDOW_IDS, probeSummary({ restored: 5 })),
+    },
+  });
   await gotoHistory(page);
 
-  // 三行探测全部悬在途中，账本静态事实仍必须完整在屏。
+  // 批量探测悬在途中，账本静态事实仍必须完整在屏。
   const rows = page.locator(".row");
   await expect(rows).toHaveCount(3);
   await expect(rows.nth(0)).toContainText("purge");
@@ -293,12 +320,48 @@ test("KTD3 首屏渲染不阻塞于探测：probe_run 全部悬挂时列表静�
   await expect(page.locator(".head")).toContainText("600 MiB");
 
   // 确认探测确实已发出（否则这条用例可能因"根本没探测"而空过）。
-  expect((await callsFor(page, "probe_run")).length).toBeGreaterThan(0);
+  expect((await callsFor(page, "probe_runs")).length).toBe(1);
 
-  // 放行一条：静态字段不受影响，该行转为可撤销。
-  await releaseDeferred(page, "probe-hang-1");
+  // 放行后静态字段不受影响，各行转为可撤销。
+  await releaseDeferred(page, "window-probe-hang");
   await expect(rows).toHaveCount(3);
   await expect(rows.nth(0)).toContainText("可放回 5 项");
+});
+
+test("KTD3 首屏探测只发一次 IPC：整个可视窗口共用一次 probe_runs", async ({ page }) => {
+  // 回归护栏。曾经逐行各发一次 probe_run，后端于是把整本账本解析 N 遍——首屏 12 行
+  // 即 13 次全量解析（1 次列表 + 12 次探测），且 12 个 spawn_blocking 并发跑，
+  // 峰值内存是账本体积的 12 倍。「打开历史面恒定廉价」这个目标从**体积**一侧被架空。
+  const many = Array.from({ length: 20 }, (_, i) =>
+    historySummary(`bulk-${i}`, {
+      timestamp: 1_700_000_000 - i * 3600,
+      restorableTotal: 3,
+    }),
+  );
+  await installTauriMock(page, {
+    ...defaultHandlers(),
+    list_history: { result: historyListing(many) },
+    probe_runs: {
+      result: probeEntriesAll(
+        many.map((e) => e.run_id),
+        probeSummary({ restored: 3 }),
+      ),
+    },
+  });
+  await gotoHistory(page);
+  await expect(page.locator(".row")).toHaveCount(20);
+
+  // 一次批量，零次单条——不论首屏有多少行。
+  await expect.poll(async () => (await callsFor(page, "probe_runs")).length).toBe(1);
+  await page.waitForTimeout(600);
+  expect(await callsFor(page, "probe_runs")).toHaveLength(1);
+  expect(await callsFor(page, "probe_run")).toHaveLength(0);
+
+  // 批量请求的行数受窗口上限约束，不等于账本条数（成本与在看的条数成正比）。
+  const call = await lastCall(page, "probe_runs");
+  const requested = call?.args.runIds as string[];
+  expect(requested.length).toBeLessThanOrEqual(12);
+  expect(requested.length).toBeGreaterThan(0);
 });
 
 test("R1 读取账本失败时显式报错，不伪装成空态", async ({ page }) => {
@@ -611,23 +674,21 @@ test("R8c 无同址重叠时不虚报后果提示", async ({ page }) => {
 test("AE12/R7 探测—撤销落差：显式说明不一致并重新探测", async ({ page }) => {
   // 探测报可放回 5，用户读明细期间在 Finder 清空了废纸篓，撤销得到全 skipped。
   //
-  // sequence 要按**真实调用序**排：可视行自动探测(1) → 展开强制重探(2) → 撤销后重探(3)。
-  // 前两次都报「可放回 5」，第三次才反映废纸篓已被清空的新事实。
-  await installTauriMock(
-    page,
-    historyHandlers({
-      list_history: { result: historyListing(oneRestorableEntry()) },
-      probe_run: {
-        sequence: [
-          { result: probeSummary({ restored: 5 }) },
-          { result: probeSummary({ restored: 5 }) },
-          // 撤销后的重探：物理事实已变（废纸篓被清空）。
-          { result: probeSummary({ skippedTrashMissing: 5 }) },
-        ],
-      },
-      undo: { result: restoreReport({ skipped: ["/a", "/b", "/c", "/d", "/e"] }) },
-    }),
-  );
+  // 首屏由 probe_runs 报「可放回 5」；单条 probe_run 的 sequence 按真实调用序排：
+  // 展开强制重探(1) 仍报 5，撤销后重探(2) 才反映废纸篓已被清空的新事实。
+  await installTauriMock(page, {
+    ...defaultHandlers(),
+    list_history: { result: historyListing(oneRestorableEntry()) },
+    probe_runs: { result: probeEntriesAll(WINDOW_IDS, probeSummary({ restored: 5 })) },
+    probe_run: {
+      sequence: [
+        { result: probeSummary({ restored: 5 }) },
+        // 撤销后的重探：物理事实已变（废纸篓被清空）。
+        { result: probeSummary({ skippedTrashMissing: 5 }) },
+      ],
+    },
+    undo: { result: restoreReport({ skipped: ["/a", "/b", "/c", "/d", "/e"] }) },
+  });
   await gotoHistory(page);
   await expandRow(page, 0);
 
@@ -639,8 +700,8 @@ test("AE12/R7 探测—撤销落差：显式说明不一致并重新探测", asy
   await expect(row).toContainText("探测时可放回 5 项");
   await expect(row).toContainText("实际放回 0 项");
   await expect(row).toContainText("已重新探测");
-  // 确实重探了（撤销后又发了一次 probe_run）。
-  await expect.poll(async () => (await callsFor(page, "probe_run")).length).toBe(3);
+  // 确实重探了（展开 1 次 + 撤销后 1 次）。
+  await expect.poll(async () => (await callsFor(page, "probe_run")).length).toBe(2);
 });
 
 test("R11 界面任何位置不暗示永久删除可撤销", async ({ page }) => {
@@ -671,20 +732,19 @@ test("R11 界面任何位置不暗示永久删除可撤销", async ({ page }) =>
 });
 
 test("探测失败时显式报错并可重试，不谎称已无法放回", async ({ page }) => {
-  // sequence 按真实调用序：自动探测(1) 失败 → 展开重探(2) 失败 → 点重试(3) 成功。
-  await installTauriMock(
-    page,
-    historyHandlers({
-      list_history: { result: historyListing(oneRestorableEntry()) },
-      probe_run: {
-        sequence: [
-          { error: "探测线程异常" },
-          { error: "探测线程异常" },
-          { result: probeSummary({ restored: 5 }) },
-        ],
-      },
-    }),
-  );
+  // 首屏批量探测失败（静默降级为"未探测"，不升级成整屏错误）；展开触发单条重探仍失败
+  // → 显式报错；点重试成功。sequence 按单条命令的真实调用序排。
+  await installTauriMock(page, {
+    ...defaultHandlers(),
+    list_history: { result: historyListing(oneRestorableEntry()) },
+    probe_runs: { error: "批量探测线程异常" },
+    probe_run: {
+      sequence: [
+        { error: "探测线程异常" },
+        { result: probeSummary({ restored: 5 }) },
+      ],
+    },
+  });
   await gotoHistory(page);
   await expandRow(page, 0);
 
@@ -698,10 +758,10 @@ test("探测失败时显式报错并可重试，不谎称已无法放回", async
   await expect(row).toContainText("可放回 5 项");
 });
 
-test("KTD3 一行至多自动探测一次：展开后总调用次数不因 effect 自触发而放大", async ({ page }) => {
-  // 回归护栏。曾经 `$effect(() => { if (autoProbe) void runProbe() })` 读了 runProbe 自己会写的
-  // probing/probe/probeError，构成自触发环——一行被探测 5 次，探测成本随状态写入次数放大，
-  // 而这正是 KTD3 要按可视行封顶的那个成本。
+test("展开只追加一次单条重探，不因反应式自触发而放大", async ({ page }) => {
+  // 回归护栏。曾经组件内的自动探测 $effect 读了 runProbe 自己会写的状态，构成自触发环——
+  // 实测一行被探测 5 次。探测已上提到父组件批量进行，组件内只剩展开/撤销后的单条重探；
+  // 这条用例守住"展开只加一次"这个不变量。
   await installTauriMock(
     page,
     historyHandlers({
@@ -712,16 +772,16 @@ test("KTD3 一行至多自动探测一次：展开后总调用次数不因 effec
   await gotoHistory(page);
   await expect(page.locator(".row")).toHaveCount(1);
 
-  // 自动探测（可视行）：恰好一次。
+  // 首屏：一次批量，零次单条。
+  await expect.poll(async () => (await callsFor(page, "probe_runs")).length).toBe(1);
+  expect(await callsFor(page, "probe_run")).toHaveLength(0);
+
+  // 展开：强制重探一次（折叠期间废纸篓可能已变），且**只有**一次。
+  await expandRow(page, 0);
   await expect.poll(async () => (await callsFor(page, "probe_run")).length).toBe(1);
   await page.waitForTimeout(600);
   expect(await callsFor(page, "probe_run")).toHaveLength(1);
-
-  // 展开强制重探：再加一次，共两次——不是 5 次、也不是每次状态写入都加一次。
-  await expandRow(page, 0);
-  await expect.poll(async () => (await callsFor(page, "probe_run")).length).toBe(2);
-  await page.waitForTimeout(600);
-  expect(await callsFor(page, "probe_run")).toHaveLength(2);
+  expect(await callsFor(page, "probe_runs")).toHaveLength(1);
 });
 
 test("960×680 默认窗口：6 个 tab 可见可点、无横向滚动", async ({ page }) => {
@@ -745,4 +805,91 @@ test("960×680 默认窗口：6 个 tab 可见可点、无横向滚动", async (
   // 点最后一个 tab 确实可达。
   await tabs.nth(5).click();
   await expect(page.getByText("历史模式")).toBeVisible();
+});
+
+test("窗口外的行状态格不空白：明说尚未探测，且展开即探", async ({ page }) => {
+  // 回归护栏。窗口上限 12 行，第 13 行起既无批量结果也非 in-flight，那一档曾从
+  // 状态格的 {#if} 链尾漏出去、渲染成**空白**——用户看到一列什么都没有的格子（评审发现）。
+  const many = Array.from({ length: 15 }, (_, i) =>
+    historySummary(`w-${i}`, { timestamp: 1_700_000_000 - i * 3600, restorableTotal: 2 }),
+  );
+  await installTauriMock(page, {
+    ...defaultHandlers(),
+    list_history: { result: historyListing(many) },
+    // 只回窗口内那批（前 12 条），第 13 行起没有结果。
+    probe_runs: {
+      result: probeEntriesAll(
+        many.slice(0, 12).map((e) => e.run_id),
+        probeSummary({ restored: 2 }),
+      ),
+    },
+    probe_run: { result: probeSummary({ restored: 2 }) },
+  });
+  await gotoHistory(page);
+  await expect(page.locator(".row")).toHaveCount(15);
+
+  // 窗口内：已有结论。
+  await expect(page.locator(".row").nth(0)).toContainText("可放回 2 项");
+
+  // 窗口外：必须说出"尚未探测"，不得空白、也不得假称任何结论。
+  const outside = page.locator(".row").nth(14);
+  await expect(outside.locator(".status")).not.toHaveText("");
+  await expect(outside).toContainText("展开可查看");
+  await expect(outside).not.toContainText("可放回 2 项");
+  await expect(outside).not.toContainText("已无法自动放回");
+  await expect(outside).not.toContainText("已放回原处");
+
+  // 展开即探，随后给出结论。
+  await expandRow(page, 14);
+  await expect(outside).toContainText("可放回 2 项");
+});
+
+test("撤销结果的跳过项逐项显示原因：已放回原处与废纸篓中已无此项不得同形", async ({ page }) => {
+  // 回归护栏。skippedOutcomes 刻意把三种状态并成一档，只列路径这两者就长得一模一样——
+  // 而它们物理上相反，正是本轮全部工作要分开的那两句话（评审发现）。
+  await installTauriMock(
+    page,
+    historyHandlers({
+      list_history: { result: historyListing(oneRestorableEntry()) },
+      probe_run: { result: probeSummary({ restored: 5 }) },
+      undo: {
+        result: restoreReport({
+          restored: ["/ok/a"],
+          alreadyAtOriginal: ["/back/came-home"],
+          skipped: ["/occupied/taken"],
+        }),
+      },
+    }),
+  );
+  await gotoHistory(page);
+  await expandRow(page, 0);
+  await page.locator(".row").nth(0).getByRole("button", { name: /撤销这次清理/ }).click();
+
+  const skips = page.locator(".row").nth(0).locator(".skips");
+  await expect(skips).toContainText("/back/came-home");
+  await expect(skips).toContainText("已放回原处");
+  await expect(skips).toContainText("/occupied/taken");
+  await expect(skips).toContainText("原位置已被占用");
+  // 极性：两句话必须都在，且不是同一句。
+  await expect(skips).not.toContainText("废纸篓中已无此项");
+});
+
+test("逐项探测失败不谎称已无法放回，且不提供撤销", async ({ page }) => {
+  await installTauriMock(
+    page,
+    historyHandlers({
+      list_history: { result: historyListing(oneRestorableEntry()) },
+      probe_run: { result: probeSummary({ failed: 5 }) },
+    }),
+  );
+  await gotoHistory(page);
+  await expandRow(page, 0);
+
+  const row = page.locator(".row").nth(0);
+  await expect(row).toContainText("探测失败");
+  await expect(row).toContainText("无法判断");
+  // 极性锚点：不得把"没能判断成"说成"判断出没了"。
+  await expect(row).not.toContainText("已无法自动放回");
+  await expect(row).not.toContainText("已放回原处");
+  await expect(row.getByRole("button", { name: /撤销这次清理/ })).toHaveCount(0);
 });

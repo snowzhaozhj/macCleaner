@@ -13,6 +13,7 @@
     countRestore,
     failedOutcomes as pickFailed,
     probeRun,
+    skipLabel,
     skippedOutcomes as pickSkipped,
     undo,
     type HistorySummary,
@@ -28,24 +29,34 @@
     entry,
     now,
     onOpenTrash,
-    autoProbe = false,
+    initialProbe = null,
+    inWindow = false,
   }: {
     entry: HistorySummary;
     /** 相对时间的基准时刻（列表的数据快照时刻），由父组件统一传入。 */
     now: number;
     onOpenTrash: () => void;
     /**
-     * 置位则在首屏绘制**之后**自动探测一次（父组件对可视行开启）。
+     * 父组件批量探测得到的本行结果（可视窗口内的行才有）。
      *
-     * 为什么需要它：这个功能存在的理由就是「哪些还能拿回来」。若折叠列表只能把行分成
-     * 「确定不能」与「不知道」两类，用户得逐条展开才能扫出候选——默认上限 100 条就是
-     * 最坏 100 次点击，功能的核心问题被挪到了交互之后。故可视行自动探测，但**不阻塞首屏**。
+     * 探测**不由本组件发起**：逐行自行探测会让后端把整本账本解析 N 遍（每行一次
+     * `history::load`，含两份完整路径清单的反序列化），首屏 12 行即 12 次并发全量解析。
+     * 故父组件一次 `probeRuns` 服务整个窗口，本组件只消费结果——展开时才自己发单条重探。
      */
-    autoProbe?: boolean;
+    initialProbe?: ProbeSummary | null;
+    /**
+     * 本行是否在可视窗口内（父组件会为其批量探测）。
+     *
+     * 窗口外的行既没有 `initialProbe` 也不该显示成"探测中"——它是**尚未探测**，
+     * 展开即探。两者的区别必须说出来，否则那一档会渲染成空白。
+     */
+    inWindow?: boolean;
   } = $props();
 
   let expanded = $state(false);
-  let probe = $state<ProbeSummary | null>(null);
+  /** 本行自己重探（展开/撤销后）得到的结果；未重探时用父组件的批量结果。 */
+  let reprobed = $state<ProbeSummary | null>(null);
+  const probe = $derived(reprobed ?? initialProbe);
   let probeError = $state<string | null>(null);
   let probing = $state(false);
   let undoing = $state(false);
@@ -55,8 +66,14 @@
   let promisedAtUndo = $state(0);
 
   // 变量名不能叫 state：会遮蔽 $state rune，导致同文件后续所有 $state 调用类型失效。
-  const status = $derived(rowState(entry, probe, probeError));
+  // 窗口内但结果还没到 = 父组件的批量探测在途，与"窗口外尚未探测"是两回事。
+  const awaitingWindowProbe = $derived(
+    inWindow && probe === null && probeError === null && entry.restorable_total > 0,
+  );
+  const status = $derived(rowState(entry, probe, probeError, probing || awaitingWindowProbe));
   const undoable = $derived(canUndo(status));
+  /** 探测承诺的可放回项数（非 restorable 档为 0）。撤销按钮文案与撤销前快照共用。 */
+  const restorableCount = $derived(status.kind === "restorable" ? status.count : 0);
   const counts = $derived(undoResult ? countRestore(undoResult) : null);
   const skipped = $derived(undoResult ? pickSkipped(undoResult) : []);
   const failed = $derived(undoResult ? pickFailed(undoResult) : []);
@@ -76,7 +93,7 @@
     probing = true;
     probeError = null;
     try {
-      probe = await probeRun(entry.run_id);
+      reprobed = await probeRun(entry.run_id);
     } catch (e) {
       probeError = String(e);
     } finally {
@@ -100,7 +117,7 @@
     if (undoResult !== null && undoResult.outcomes.length > 0) return;
     undoing = true;
     undoError = null;
-    promisedAtUndo = status.kind === "restorable" ? status.count : 0;
+    promisedAtUndo = restorableCount;
     try {
       const report = await undo(entry.run_id);
       undoResult = report;
@@ -118,21 +135,11 @@
   }
 
   /**
-   * 可视行的绘制后自动探测。`$effect` 在 DOM 提交之后运行，故账本静态事实必已在屏——
-   * 这正是 KTD3 要的「不阻塞首屏」：探测是补充，不是渲染的前置条件。
-   *
-   * **只读 `autoProbe`，不读 `probe`/`probing`/`probeError`**：那三个是 `runProbe` 自己会写的
-   * 状态，读了就构成「effect 写自己依赖的状态」的自触发环——本仓实测过一行因此被探测 5 次
-   * （每次写 probing/probe 都让 effect 重跑）。`autoProbed` 用普通变量而非 `$state`，
-   * 使它不参与反应式依赖、只作一次性闸门。列表按 `run_id` keyed，换记录即换组件实例，
-   * 故无需在此处理 run_id 变化。
+   * 本组件**不发起**首屏探测（历史原因值得记下）：曾经这里有个 `$effect` 自动探测，
+   * 它读了 `runProbe` 自己会写的状态而构成自触发环，实测一行被探测 5 次；改成一次性闸门后
+   * 环没了，但每行仍各发一次 IPC、后端各解析一遍整本账本。现在探测上提到父组件批量进行，
+   * 这两个问题一并消失——组件内只保留展开与撤销后的单条重探。
    */
-  let autoProbed = false;
-  $effect(() => {
-    if (!autoProbe || autoProbed) return;
-    autoProbed = true;
-    void runProbe();
-  });
 </script>
 
 <li class="row" class:expanded>
@@ -152,9 +159,13 @@
       {:else if status.kind === "gone"}
         <span class="muted">已无法自动放回</span>
       {:else if status.kind === "probe-error"}
-        <span class="warn">探测失败</span>
-      {:else if probing}
+        <span class="error-text">探测失败</span>
+      {:else if status.kind === "probing"}
         <span class="muted">探测中…</span>
+      {:else}
+        <!-- unknown：超出可视行自动探测范围，尚未探测。必须说出来——原本这一档从
+             {#if} 链尾漏出去，第 13 行起的状态格全是空白（评审发现）。 -->
+        <span class="muted">展开可查看能否放回</span>
       {/if}
     </span>
   </button>
@@ -175,10 +186,10 @@
 
   {#if expanded}
     <div class="detail">
-      {#if probing && probe === null}
+      {#if status.kind === "probing" && probe === null}
         <p class="muted" role="status" aria-live="polite">正在探测这些项此刻是否还能放回…</p>
       {:else if status.kind === "probe-error"}
-        <p class="warn" role="alert">
+        <p class="error-text" role="alert">
           探测失败：{status.message}
           <button class="link" onclick={() => void runProbe(true)}>重试</button>
         </p>
@@ -205,7 +216,7 @@
       {#if undoable && undoResult === null}
         <p class="actions">
           <button class="link undo" onclick={() => void runUndo()} disabled={undoing}>
-            {undoing ? "撤销中…" : `撤销这次清理（放回 ${status.kind === "restorable" ? status.count : 0} 项）`}
+            {undoing ? "撤销中…" : `撤销这次清理（放回 ${restorableCount} 项）`}
           </button>
         </p>
       {/if}
@@ -213,7 +224,7 @@
       <!-- 撤销结果就地播报（屏幕阅读器可闻，同 CleanReceipt 先例）。 -->
       <div class="undo-result" role="status" aria-live="polite">
         {#if undoError !== null}
-          <p class="warn" role="alert">撤销失败：{undoError}</p>
+          <p class="error-text" role="alert">撤销失败：{undoError}</p>
         {:else if counts !== null}
           <p class="line">
             已放回 <strong class="ok">{counts.restored}</strong> 项
@@ -235,7 +246,13 @@
               <p class="sec-head">以下项已跳过（原文件未受影响）：</p>
               <ul>
                 {#each skipped as o (o.original)}
-                  <li><PathText path={o.original} /></li>
+                  <li>
+                    <PathText path={o.original} />
+                    <!-- 必须逐项显示原因：skippedOutcomes 把「已放回原处」与
+                         「废纸篓中已无此项」并成一档，只列路径这两者就长得一样，
+                         而它们物理上相反——正是本轮全部工作要分开的那两句话。 -->
+                    <span class="sec-reason">{skipLabel(o.status)}</span>
+                  </li>
                 {/each}
               </ul>
             </section>
@@ -308,10 +325,19 @@
   .muted {
     color: var(--ink-muted);
   }
-  /* 提示类信息（同址跨 run 后果、探测失败、探测—撤销落差）用警示色，
-     与 .muted 的普通说明区分开——两者同色时用户分不出"需要注意"与"顺带一提"。 */
+  /* 提示类信息（同址跨 run 后果、探测—撤销落差）用警示色，与 .muted 的普通说明区分开——
+     两者同色时用户分不出"需要注意"与"顺带一提"。 */
   .warn {
     color: var(--state-warning);
+  }
+  /* 真错误（探测失败、撤销失败）用 danger，与上面的advisory 分开——全仓其它路由
+     的 role="alert" 都是这个语义色。 */
+  .error-text {
+    color: var(--state-danger);
+  }
+  .sec-reason {
+    color: var(--ink-muted);
+    margin-left: var(--sp-2);
   }
   .cats,
   .note {

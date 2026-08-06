@@ -126,6 +126,7 @@ pub fn run() {
             commands::orphans::clean_orphans,
             commands::history::list_history,
             commands::history::probe_run,
+            commands::history::probe_runs,
             commands::permission::check_fda,
             commands::permission::open_fda_settings,
             commands::trash::open_trash,
