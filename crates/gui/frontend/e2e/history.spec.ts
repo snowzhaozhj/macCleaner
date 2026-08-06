@@ -994,3 +994,58 @@ test("逐项探测失败不谎称已无法放回，且不提供撤销", async ({
   await expect(row).not.toContainText("已放回原处");
   await expect(row.getByRole("button", { name: /撤销这次清理/ })).toHaveCount(0);
 });
+
+test("探测失败给得出逐项原因，且样例被截断时显式披露", async ({ page }) => {
+  // 后端把失败样例按 FAILURE_SAMPLE_LIMIT 截断并回 sample_truncated，但前端曾经
+  // 一个字都不渲染——于是「N 项探测失败」是个无法诊断的死结，而那个截断标志
+  // 披露给了空气（Codex 评审记入残余风险）。本仓对静默截断有明确先例要求。
+  await installTauriMock(
+    page,
+    historyHandlers({
+      list_history: { result: historyListing(oneRestorableEntry()) },
+      probe_run: {
+        result: probeSummary({
+          failed: 25,
+          failureSample: [
+            { original: "/cache/a.db", reason: "跨卷 rename 失败" },
+            { original: "/cache/b.db", reason: "权限不足" },
+          ],
+          sampleTruncated: true,
+        }),
+      },
+    }),
+  );
+  await gotoHistory(page);
+  await expandRow(page, 0);
+
+  const row = page.locator(".row").nth(0);
+  // 逐项原因可见（诊断价值全在这里）。
+  await expect(row).toContainText("跨卷 rename 失败");
+  await expect(row).toContainText("权限不足");
+  await expect(row).toContainText("a.db");
+  // 截断显式披露：总数与实际列出的条数都要说，不能只列 2 条让用户以为只失败了 2 项。
+  await expect(row).toContainText("共 25 项");
+  await expect(row).toContainText("仅列出前 2 项");
+});
+
+test("探测失败样例未截断时不虚报「仅列出前 N 项」", async ({ page }) => {
+  // 极性锚点：披露文案只在真被截断时出现，否则是虚报（同 largeFileReport 的先例）。
+  await installTauriMock(
+    page,
+    historyHandlers({
+      list_history: { result: historyListing(oneRestorableEntry()) },
+      probe_run: {
+        result: probeSummary({
+          failed: 1,
+          failureSample: [{ original: "/cache/a.db", reason: "权限不足" }],
+        }),
+      },
+    }),
+  );
+  await gotoHistory(page);
+  await expandRow(page, 0);
+
+  const row = page.locator(".row").nth(0);
+  await expect(row).toContainText("权限不足");
+  await expect(row).not.toContainText("仅列出前");
+});

@@ -229,6 +229,26 @@
           探测失败：{status.message}
           <button class="link" onclick={() => void runProbe(true)}>重试</button>
         </p>
+        {#if probe !== null && probe.failure_sample.length > 0}
+          <!-- 逐项失败要给得出原因，否则「N 项探测失败」是个无法诊断的死结。
+               后端已把样例按 FAILURE_SAMPLE_LIMIT 截断并给出 sample_truncated——
+               那个标志存在的唯一理由就是在此显式披露，不披露就等于静默截断。 -->
+          <section class="failures">
+            <p class="sec-head">
+              失败原因{probe.sample_truncated
+                ? `（共 ${probe.failed} 项，仅列出前 ${probe.failure_sample.length} 项）`
+                : ""}：
+            </p>
+            <ul>
+              {#each probe.failure_sample as f (f.original)}
+                <li>
+                  <PathText path={f.original} />
+                  <span class="fail-reason">{f.reason}</span>
+                </li>
+              {/each}
+            </ul>
+          </section>
+        {/if}
       {:else if status.kind === "already-restored"}
         <!-- R10/AE3：inode 身份比对证明的事实，不是推断。不出现「可撤销」。 -->
         <p class="note">这次清理的 {status.count} 项已放回原处，无需再撤销。</p>
