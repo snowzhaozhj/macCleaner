@@ -723,3 +723,26 @@ test("KTD3 一行至多自动探测一次：展开后总调用次数不因 effec
   await page.waitForTimeout(600);
   expect(await callsFor(page, "probe_run")).toHaveLength(2);
 });
+
+test("960×680 默认窗口：6 个 tab 可见可点、无横向滚动", async ({ page }) => {
+  // tauri.conf.json 的默认窗口尺寸。第六个 tab 的布局风险必须在这个视口下验。
+  await page.setViewportSize({ width: 960, height: 680 });
+  await installTauriMock(page, defaultHandlers());
+  await page.goto("/");
+
+  const nav = page.getByRole("navigation", { name: "功能切换" });
+  const tabs = nav.getByRole("button");
+  await expect(tabs).toHaveCount(6);
+  for (let i = 0; i < 6; i += 1) {
+    await expect(tabs.nth(i)).toBeVisible();
+  }
+  // 无横向滚动（挤出去的 tab 会造成 scrollWidth > clientWidth）。
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+  );
+  expect(overflow).toBeLessThanOrEqual(0);
+
+  // 点最后一个 tab 确实可达。
+  await tabs.nth(5).click();
+  await expect(page.getByText("历史模式")).toBeVisible();
+});
