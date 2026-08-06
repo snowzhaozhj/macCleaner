@@ -1,29 +1,41 @@
 <script lang="ts">
   /**
-   * 「历史」路由：读清理账本回看历次 clean/purge/orphans。
-   *
-   * **本轮只做只读列表**（U5）；展开探测与逐行撤销在 U5b 叠加。故此刻不出现任何撤销入口——
-   * 这个中间态本身要能独立验收。
+   * 「历史」路由：读清理账本回看历次 clean/purge/orphans，并对任意一条仍可放回的记录撤销。
    *
    * 三条诚实约束贯穿全文：
-   * - **首屏不阻塞于探测**（KTD3）。列表只渲染账本静态事实（时间/类型/释放量/项数/分类），
-   *   外加 `restorable_total === 0` 这一无需碰文件系统即可断言的判断。
+   * - **首屏不阻塞于探测**（KTD3）。列表先渲染账本静态事实（时间/类型/释放量/项数/分类），
+   *   外加 `restorable_total === 0` 这一无需碰文件系统即可断言的判断；探测在绘制之后
+   *   对可视行异步并发进行（带并发上限），展开某行可强制重探。
    * - **覆盖范围要声明**（R2）。账本只记命令行与桌面端的清理，TUI 的删除一条都不写
    *   （`crates/tui/src/delete.rs` 丢弃 CleanReport）。对以 TUI 为主的用户，
    *   「清理后会在此累计」是一句会被证伪的承诺，故明说范围。
    * - **不静默截断/不静默吞行**（R12/R4）。超上限显式告知总数，坏行显式告知条数。
+   *
+   * **跨界面一致性靠观测物理事实，不靠同步前端状态**（KTD4）：在 Clean 回执撤销后切到这里，
+   * 本行的探测会验出原址 inode 与账本记录一致而报「已放回原处」，故无需应用级 store。
+   * 能观测的就别缓存——缓存会带来失效时机与跨会话两个新问题，而物理事实本来就跨界面一致。
    */
   import { onMount } from "svelte";
-  import { listHistory, type HistoryListing, type HistorySummary } from "../lib/ipc";
+  import { listHistory, openTrash, type HistoryListing } from "../lib/ipc";
   import { formatBytes } from "../lib/format";
   import { relativeTime } from "../lib/relative-time";
   import { withViewTransition } from "../lib/transition";
   import Shell from "../lib/Shell.svelte";
+  import HistoryRow from "../lib/HistoryRow.svelte";
   import type { Command } from "../lib/palette";
   import { registerRouteCommands } from "../lib/palette-registry.svelte";
 
   /** 展示上限。真实账本规模无法在本机测得，故取保守值并**显式披露**截断（A6）。 */
   const LIMIT = 100;
+
+  /**
+   * 绘制后自动探测的行数上限（KTD3 的并发上限）。
+   *
+   * 探测成本 = 每个 `restorable` 项 1–2 次 `symlink_metadata`。让它与**用户实际在看的条数**
+   * 成正比、而非与账本长度成正比：故只对最前面这些行自动探测，其余靠展开按需触发。
+   * 取 12 是因为 960×680 默认窗口（`crates/gui/tauri.conf.json`）一屏放不下更多行。
+   */
+  const AUTO_PROBE_ROWS = 12;
 
   // 单阶段相位机（同 Orphans 的形状）：本轮无删除相位——只读列表。
   type Phase = "loading" | "ready" | "empty" | "error";
@@ -66,11 +78,8 @@
     }
   }
 
-  /** 某行的分类构成文案（「系统缓存 1.2 MB · 日志 300 KB」）。 */
-  function categoryLine(entry: HistorySummary): string {
-    return entry.categories
-      .map((c) => `${c.name} ${formatBytes(c.size)}`)
-      .join(" · ");
+  function onOpenTrash() {
+    void openTrash();
   }
 
   const paletteCommands = $derived<Command[]>([
@@ -139,24 +148,13 @@
       </div>
     {:else if phase === "ready"}
       <ul class="rows">
-        {#each entries as entry (entry.run_id)}
-          <li class="row">
-            <div class="row-main">
-              <span class="age">{relativeTime(entry.timestamp, loadedAt)}</span>
-              <span class="cmd">{entry.command}</span>
-              <span class="freed-cell">{formatBytes(entry.freed)}</span>
-              <span class="count">{entry.count} 项</span>
-            </div>
-            {#if entry.categories.length > 0}
-              <p class="cats">{categoryLine(entry)}</p>
-            {/if}
-            {#if entry.restorable_total === 0}
-              <!-- 无需探测即可断言的事实（R6）：没有落点映射就一定无法自动放回。
-                   措辞**不承诺**废纸篓里还在——`--permanent` 删除同样写账本且 restorable 为空，
-                   与「Trash 但落点未捕获」在账本上不可区分。 -->
-              <p class="no-restore">本次清理无确定性落点记录，无法自动放回。</p>
-            {/if}
-          </li>
+        {#each entries as entry, i (entry.run_id)}
+          <HistoryRow
+            {entry}
+            now={loadedAt}
+            {onOpenTrash}
+            autoProbe={i < AUTO_PROBE_ROWS}
+          />
         {/each}
       </ul>
     {/if}
@@ -229,40 +227,6 @@
     display: flex;
     flex-direction: column;
     gap: var(--sp-2);
-  }
-  .row {
-    padding: var(--sp-2) var(--sp-3);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius);
-    background: var(--surface-raised);
-  }
-  .row-main {
-    display: grid;
-    grid-template-columns: 6em 5em 1fr auto;
-    gap: var(--sp-3);
-    align-items: baseline;
-  }
-  .age {
-    color: var(--ink-muted);
-    font-size: 0.9em;
-  }
-  .cmd {
-    font-family: var(--font-mono);
-    font-size: 0.85em;
-    color: var(--accent);
-  }
-  .freed-cell {
-    font-family: var(--font-mono);
-  }
-  .count {
-    color: var(--ink-muted);
-    font-size: 0.9em;
-  }
-  .cats,
-  .no-restore {
-    margin: var(--sp-1) 0 0;
-    color: var(--ink-muted);
-    font-size: 0.8em;
   }
   .empty {
     margin: auto;
