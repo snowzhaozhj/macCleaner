@@ -418,6 +418,99 @@ export function largeFiles(limit: number): Promise<LargeFileReport> {
   return invoke<LargeFileReport>("large_files", { limit });
 }
 
+// ---- 清理历史（账本回看 + 按需探测）----
+
+/** 一次清理里某个分类的回收小结（后端 `CategorySummary` 的投影）。 */
+export type CategorySummary = {
+  name: string;
+  size: number;
+  count: number;
+};
+
+/**
+ * 一次清理在历史列表里的摘要。**故意不含路径清单**——一次 clean 可产生上万条路径，
+ * 整本回传约 27 MiB，而列表一个字段都用不到（后端 `HistorySummary`）。
+ *
+ * `command` 是展示串（`"clean"` / `"purge"` / `"orphans"`）而非联合类型：后端新增命令类型时
+ * 界面照常显示，不会因前端不认识这个值而炸。
+ *
+ * `restorable_total` 只说明**清理当时**捕获到了落点，**不说明此刻还能放回**——那要
+ * `probeRun` 探测（账本里的映射对已清空的废纸篓恒为真）。但 `=== 0` 是个无需探测即可断言
+ * 的事实：没有映射就一定无法自动放回。
+ */
+export type HistorySummary = {
+  run_id: string;
+  timestamp: number;
+  command: string;
+  freed: number;
+  count: number;
+  categories: CategorySummary[];
+  restorable_total: number;
+};
+
+/**
+ * 历史列表返回体。`total_matched > entries.length` 即被 limit 截断，UI 必须显式披露
+ * （同 `LargeFileReport` 的先例）；`skipped_lines > 0` 表示账本里有无法解析的行，也须如实告知。
+ */
+export type HistoryListing = {
+  entries: HistorySummary[];
+  total_matched: number;
+  skipped_lines: number;
+  ledger_path: string;
+};
+
+/** 探测中失败的一项（只有原址，无落点——落点路径不出 IPC）。 */
+export type ProbeFailure = {
+  original: string;
+  reason: string;
+};
+
+/**
+ * 与某条清理存在原址重叠的**更晚**一次清理。撤销较早那条会占住原址，
+ * 使这一条再也无法自动放回（`restore` 绝不覆盖原址）——界面须在展开时提示此后果。
+ */
+export type OverlappingRun = {
+  run_id: string;
+  timestamp: number;
+  overlapping_count: number;
+};
+
+/**
+ * 一次只读探测的投影结果（后端 `ProbeSummary`）。逐项完整路径不出 IPC，只有
+ * `failure_sample` 带原址且有条数上限。
+ *
+ * `already_at_original` 与 `skipped_trash_missing` **物理上相反**：前者由 inode 身份比对
+ * 证明"文件已回到原处"，后者是"文件确已消失"。界面必须分开表述。
+ */
+export type ProbeSummary = {
+  restored: number;
+  already_at_original: number;
+  skipped_target_occupied: number;
+  skipped_trash_missing: number;
+  failed: number;
+  total_probed: number;
+  failure_sample: ProbeFailure[];
+  sample_truncated: boolean;
+  overlapping_later_runs: OverlappingRun[];
+};
+
+/**
+ * 读清理账本，倒序返回最新 `limit` 条摘要。**不做任何文件系统探测**——
+ * 故打开历史面的成本与落点状态无关，"此刻能否放回"另经 `probeRun` 按需取得。
+ */
+export function listHistory(limit: number): Promise<HistoryListing> {
+  return invoke<HistoryListing>("list_history", { limit });
+}
+
+/**
+ * 只读探测某次清理此刻是否仍可放回（`restore(dry_run=true)`，**不移动任何文件**）。
+ *
+ * 与真实放回走完全相同的判定，故不存在第二套"能不能放回"的实现。撤销仍走 `undo(runId)`。
+ */
+export function probeRun(runId: string): Promise<ProbeSummary> {
+  return invoke<ProbeSummary>("probe_run", { runId });
+}
+
 /**
  * 删除 analyze 中标记的路径（恒移废纸篓）。
  * `confirmToken`：含 Risky 项时须传用户输入的确认口令，后端二次校验（防绕过 type-to-confirm）。

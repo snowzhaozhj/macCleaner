@@ -11,8 +11,14 @@ import type {
   ScanResult,
   ScanItem,
   CategoryGroup,
+  CategorySummary,
   CleanReport,
   CleanResponse,
+  HistoryListing,
+  HistorySummary,
+  OverlappingRun,
+  ProbeFailure,
+  ProbeSummary,
   RestoreReport,
   RestoreStatus,
   DirNode,
@@ -161,6 +167,102 @@ export function restoreReport(opts: {
 /** 空撤销报告（run_id 未命中/无落点）——前端据此退回 Finder 手动放回。 */
 export function emptyRestoreReport(): RestoreReport {
   return { outcomes: [], dry_run: false };
+}
+
+// ---- 清理历史（账本回看 + 按需探测）----
+
+const FAKE_LEDGER = "/Users/tester/.local/state/maccleaner/history.jsonl";
+
+/**
+ * 一条历史摘要。`freed` 默认由 `categories` 之和派生——**夹具内部的算术关系必须自洽**，
+ * 否则「列表合计 == 各行之和」这类对账断言会结构性失效（本仓踩过示意计数与夹具内容不符的坑）。
+ * 需要造不自洽的数据（测对账断言本身能红）时显式传 `freed`。
+ */
+export function historySummary(
+  runId: string,
+  opts: {
+    timestamp?: number;
+    command?: string;
+    categories?: CategorySummary[];
+    count?: number;
+    freed?: number;
+    restorableTotal?: number;
+  } = {},
+): HistorySummary {
+  const categories = opts.categories ?? [{ name: "系统缓存", size: 1_000_000, count: 3 }];
+  const derivedFreed = categories.reduce((s, c) => s + c.size, 0);
+  const derivedCount = categories.reduce((s, c) => s + c.count, 0);
+  return {
+    run_id: runId,
+    timestamp: opts.timestamp ?? 1_700_000_000,
+    command: opts.command ?? "clean",
+    freed: opts.freed ?? derivedFreed,
+    count: opts.count ?? derivedCount,
+    categories,
+    // 默认「有落点」：多数用例关心的是可撤销那条路径；无落点用例显式传 0。
+    restorable_total: opts.restorableTotal ?? derivedCount,
+  };
+}
+
+/**
+ * 历史列表返回体。`totalMatched` 省略时等于 entries 长度（未截断）；显式传更大的值即模拟截断，
+ * 用于断言 UI 是否诚实披露「共 M 次」（同 `largeFileReport` 的先例）。
+ */
+export function historyListing(
+  entries: HistorySummary[],
+  opts: { totalMatched?: number; skippedLines?: number; ledgerPath?: string } = {},
+): HistoryListing {
+  return {
+    entries,
+    total_matched: opts.totalMatched ?? entries.length,
+    skipped_lines: opts.skippedLines ?? 0,
+    ledger_path: opts.ledgerPath ?? FAKE_LEDGER,
+  };
+}
+
+/**
+ * 一次探测的投影结果。默认「全部可放回」；各档显式传数字即可造出三种界面状态：
+ * `restored > 0` → 可撤销；`alreadyAtOriginal > 0` 且 `restored === 0` → 已放回原处；
+ * 两者皆 0 → 废纸篓中已无这些项。
+ *
+ * `totalProbed` 默认为五类计数之和——**恒等对账必须在夹具里就成立**。
+ */
+export function probeSummary(
+  opts: {
+    restored?: number;
+    alreadyAtOriginal?: number;
+    skippedTargetOccupied?: number;
+    skippedTrashMissing?: number;
+    failed?: number;
+    totalProbed?: number;
+    failureSample?: ProbeFailure[];
+    sampleTruncated?: boolean;
+    overlappingLaterRuns?: OverlappingRun[];
+  } = {},
+): ProbeSummary {
+  const restored = opts.restored ?? 0;
+  const alreadyAtOriginal = opts.alreadyAtOriginal ?? 0;
+  const skippedTargetOccupied = opts.skippedTargetOccupied ?? 0;
+  const skippedTrashMissing = opts.skippedTrashMissing ?? 0;
+  const failed = opts.failed ?? 0;
+  const sum =
+    restored + alreadyAtOriginal + skippedTargetOccupied + skippedTrashMissing + failed;
+  return {
+    restored,
+    already_at_original: alreadyAtOriginal,
+    skipped_target_occupied: skippedTargetOccupied,
+    skipped_trash_missing: skippedTrashMissing,
+    failed,
+    total_probed: opts.totalProbed ?? sum,
+    failure_sample: opts.failureSample ?? [],
+    sample_truncated: opts.sampleTruncated ?? false,
+    overlapping_later_runs: opts.overlappingLaterRuns ?? [],
+  };
+}
+
+/** 空探测摘要（run_id 未命中 / 无落点映射）。 */
+export function emptyProbeSummary(): ProbeSummary {
+  return probeSummary();
 }
 
 // ---- Uninstall 应用 ----
@@ -338,6 +440,10 @@ export function defaultHandlers(): Handlers {
     open_trash: { result: null },
     open_fda_settings: { result: null },
     reveal_in_finder: { result: null },
+    // 历史面 onMount 即发 list_history：任何顺手切到该 tab 的既有 spec 都会撞未注册 reject，
+    // 故与 undo 同源地给一个空默认（mock 对未注册命令直接 throw，见 tauri-mock.ts）。
+    list_history: { result: historyListing([]) },
+    probe_run: { result: emptyProbeSummary() },
     "plugin:path|resolve_directory": { result: FAKE_HOME },
   };
 }
