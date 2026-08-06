@@ -13,6 +13,7 @@
   import { formatBytes, summarizeReport } from "./format";
   import {
     countRestore,
+    failedOutcomes as pickFailed,
     skippedOutcomes as pickSkipped,
     type CleanReport,
     type RestoreReport,
@@ -43,9 +44,7 @@
   let undoError = $state<string | null>(null);
 
   const counts = $derived(restoreResult ? countRestore(restoreResult) : null);
-  const failedOutcomes = $derived(
-    restoreResult?.outcomes.filter((o) => o.status === "failed") ?? [],
-  );
+  const failedOutcomes = $derived(restoreResult ? pickFailed(restoreResult) : []);
   const skippedOutcomes = $derived(restoreResult ? pickSkipped(restoreResult) : []);
 
   async function handleUndo() {

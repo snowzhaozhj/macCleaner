@@ -11,6 +11,7 @@
    */
   import {
     countRestore,
+    failedOutcomes as pickFailed,
     probeRun,
     skippedOutcomes as pickSkipped,
     undo,
@@ -58,7 +59,7 @@
   const undoable = $derived(canUndo(status));
   const counts = $derived(undoResult ? countRestore(undoResult) : null);
   const skipped = $derived(undoResult ? pickSkipped(undoResult) : []);
-  const failed = $derived(undoResult?.outcomes.filter((o) => o.status === "failed") ?? []);
+  const failed = $derived(undoResult ? pickFailed(undoResult) : []);
   /** 实际放回少于探测承诺：探测之后废纸篓发生了变化，须显式说明而非只显示「放回 0 项」。 */
   const shortfall = $derived(
     counts !== null && hasProbeShortfall(promisedAtUndo, counts.restored),
@@ -307,8 +308,10 @@
   .muted {
     color: var(--ink-muted);
   }
+  /* 提示类信息（同址跨 run 后果、探测失败、探测—撤销落差）用警示色，
+     与 .muted 的普通说明区分开——两者同色时用户分不出"需要注意"与"顺带一提"。 */
   .warn {
-    color: var(--ink-muted);
+    color: var(--state-warning);
   }
   .cats,
   .note {
@@ -354,7 +357,7 @@
     gap: 2px;
   }
   .fail-reason {
-    color: var(--danger);
+    color: var(--state-danger);
     margin-left: var(--sp-2);
   }
 </style>

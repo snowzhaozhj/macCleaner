@@ -195,6 +195,17 @@ export function skippedOutcomes(report: RestoreReport): RestoreOutcome[] {
 }
 
 /**
+ * 一次撤销里放回失败的逐项结果。
+ *
+ * 与 `skippedOutcomes` 成对：两者合起来是 `RestoreStatus` 在前端的**唯一**归类点。
+ * 曾经这一侧在 `CleanReceipt` 与 `HistoryRow` 里各自内联匹配 `"failed"` 字面量——
+ * 正是 `countRestore` 改写要堵的那个洞（状态判定散落在多个消费面）在另一侧的残留。
+ */
+export function failedOutcomes(report: RestoreReport): RestoreOutcome[] {
+  return report.outcomes.filter((o) => o.status === "failed");
+}
+
+/**
  * 已安装应用信息。字段用 snake_case——mc-core 的 AppInfo 无 #[serde(rename_all)]，
  * Tauri 返回即 snake_case（与本文件其它返回体一致）。写成 bundleId 会运行时 undefined、
  * 导致每个应用都落入「未能解析残留」分支，核心功能静默失效。

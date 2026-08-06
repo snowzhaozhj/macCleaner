@@ -68,6 +68,7 @@ fn render(report: &restore::RestoreReport, entry: &HistoryEntry) {
     let restored = report.restored_count();
     let skipped = report.skipped_count();
     let failed = report.failed_count();
+    let already = report.already_at_original_count();
 
     if report.dry_run {
         println!(
@@ -92,6 +93,11 @@ fn render(report: &restore::RestoreReport, entry: &HistoryEntry) {
 
     if skipped > 0 || failed > 0 {
         println!("\n共跳过 {skipped} 项，失败 {failed} 项。");
+        // 把「已在原处」从跳过总数里点出来：它与「废纸篓中已无此项」同属跳过，
+        // 但物理上相反（东西回来了 vs 东西没了），合在一个数字里读不出区别。
+        if already > 0 {
+            println!("其中 {already} 项此前已放回原处。");
+        }
     }
 }
 

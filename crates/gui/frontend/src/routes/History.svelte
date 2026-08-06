@@ -117,7 +117,7 @@
     </p>
     {#if phase !== "loading"}
       <p class="meta">
-        数据取自 {loadedAt > 0 ? relativeTime(loadedAt, Date.now() / 1000) : ""}的快照
+        数据取自 {loadedAt > 0 ? relativeTime(loadedAt) : ""}的快照
         <span class="ledger">{listing?.ledger_path ?? ""}</span>
       </p>
     {/if}
@@ -198,14 +198,15 @@
     margin-left: var(--sp-2);
     word-break: break-all;
   }
+  /* 坏行提示用警示色：它是"账本里有东西读不出来"，不是普通说明。 */
   .warn {
     margin: var(--sp-2) 0 0;
-    color: var(--ink-muted);
+    color: var(--state-warning);
     font-size: 0.85em;
   }
   .error {
     margin: var(--sp-2) 0 0;
-    color: var(--danger);
+    color: var(--state-danger);
   }
   .link {
     font-family: var(--font-ui);

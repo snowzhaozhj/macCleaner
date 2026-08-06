@@ -83,24 +83,26 @@ pub async fn clean_orphans(
         let report =
             Engine::clean(&refs, DeleteMode::Trash, &reporter).map_err(|e| format!("清理失败: {e}"))?;
         // 旁路写账本 + 回传 run_id（无成功项/写失败 → None，前端不显撤销）。
-        let run_id = record_orphans_run(&refs, &report, &history::default_path());
+        // 命令类型必须是 Orphans：它只影响展示，故必须如实——曾错记为 Clean，
+        // 使 `maccleaner history` 把孤儿清理显示成 "clean"。护栏见 ORPHANS_LEDGER_COMMAND 的用例。
+        let run_id = history::record_run_at(
+            ORPHANS_LEDGER_COMMAND,
+            &refs,
+            &report,
+            &history::default_path(),
+        );
         Ok(CleanResponse { report, run_id })
     })
     .await
     .map_err(|e| format!("清理线程异常: {e}"))?
 }
 
-/// 把孤儿清理写进账本（`HistoryCommand::Orphans`）。
+/// 孤儿清理写入账本的命令类型。
 ///
-/// 拆成带落点参数的独立函数只为**可测**：命令层恒传 `history::default_path()`，测试传临时文件，
-/// 于是「孤儿清理记的是哪个命令类型」这条断言能压到真实调用路径上，而不是压一个复述常量的测试。
-fn record_orphans_run(
-    items: &[&ScanItem],
-    report: &mc_core::models::CleanReport,
-    ledger_path: &std::path::Path,
-) -> Option<String> {
-    history::record_run_at(HistoryCommand::Orphans, items, report, ledger_path)
-}
+/// 提成常量而非在调用点写字面量，是为了让护栏能压在**调用点实际使用的那个值**上：
+/// 若测试改为调用一个自己转发 `Orphans` 的包装函数，把调用点改回 `Clean` 该测试依旧会绿——
+/// 判据就落在了没有 bug 会去碰的地方（本仓「判据—产物解耦」那条学习的同族形态）。
+const ORPHANS_LEDGER_COMMAND: HistoryCommand = HistoryCommand::Orphans;
 
 #[cfg(test)]
 mod tests {
@@ -165,6 +167,10 @@ mod tests {
     ///
     /// 此前写的是 `Clean`，而 `maccleaner history` / `undo` 都用 `command.label()` 渲染类型列——
     /// 即孤儿清理在 CLI 里现在就显示为 "clean"。历史面加类型列会让这个谎多一个展示面。
+    ///
+    /// **压的是 `ORPHANS_LEDGER_COMMAND` 这个调用点实际使用的常量**。曾经这里调一个自己转发
+    /// `Orphans` 的包装函数，于是把调用点改回 `Clean` 该测试依旧会绿——判据落在了没有 bug 会去
+    /// 碰的地方（评审发现，本仓「判据—产物解耦」的同族形态）。
     #[test]
     fn orphans_cleanup_is_recorded_as_orphans_not_clean() {
         use mc_core::history;
@@ -184,7 +190,8 @@ mod tests {
             trashed_ino: Some(42),
         });
 
-        let run_id = record_orphans_run(&[&it], &report, &ledger);
+        // 与 clean_orphans 的调用点逐字同源：同一个常量、同一个 record_run_at。
+        let run_id = history::record_run_at(ORPHANS_LEDGER_COMMAND, &[&it], &report, &ledger);
         assert!(run_id.is_some(), "有成功项应写账本并回传 run_id 供回执撤销");
 
         let loaded = history::load(&ledger);
@@ -197,5 +204,15 @@ mod tests {
         assert_eq!(loaded[0].command.label(), "orphans", "CLI 类型列应显示 orphans");
         // 撤销锚点不受类型修正影响：restorable 映射照常建立。
         assert_eq!(loaded[0].restorable.len(), 1, "落点映射与命令类型无关，应照常捕获");
+    }
+
+    /// 纵深防御：直接钉住调用点用的那个常量本身。
+    ///
+    /// 上一条经 `record_run_at` 走真实写入路径，这一条只压常量——两者一起使得
+    /// 「改调用点」与「改常量」两种回退都至少有一条判据变红。
+    #[test]
+    fn orphans_ledger_command_constant_is_orphans() {
+        assert_eq!(ORPHANS_LEDGER_COMMAND, HistoryCommand::Orphans);
+        assert_eq!(ORPHANS_LEDGER_COMMAND.label(), "orphans");
     }
 }
