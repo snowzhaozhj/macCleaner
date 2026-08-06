@@ -53,6 +53,30 @@ Analyze 不按清理规则筛选，用户可标记任意文件或目录；因此
 ### 匹配基路径（Base Path）
 Clean 扫描流式上报 `Found` 时的**归属键**：每个清理项挂在它匹配到的规则的基路径上（根规则 = 其 `Exact` 路径，最长前缀子规则 = 子路径），而非分类名。这是删除粒度的键——若错用展示粒度的分类名做键，同根下的子规则（如"浏览器缓存" `~/Library/Caches/Google/Chrome`）会顶着父路径 `~/Library/Caches` 上报，导致同一 `PathBuf` 跨分类重复聚合、勾选耦合、计数失真。TUI 侧按 `(category, base_path)` 合并累加流式增量。
 
+## 撤销与账本 (Undo & Ledger)
+
+### 清理账本（Cleaning Ledger）
+`~/.local/state/maccleaner/history.jsonl`：每次成功清理后**追加**一行 JSON，记录时间/命令类型/各分类回收量/成功路径，以及可确定性放回的落点映射。它是**旁路观测**，不是清理的一部分——写失败只 `warn`，绝不让清理本身报错或中断（`history::record_run`）。`O_APPEND` 只增不改：给它加改写路径会让它从观测变成第二权威，并产生「记录被删掉但文件仍在废纸篓」这类新的不一致面。
+
+覆盖范围是有缺口的、且必须对用户声明：**只有 CLI 与 GUI 的 clean/purge/orphans 写账本，TUI 的删除一条都不写**（`tui/src/delete.rs` 丢弃了 `CleanReport`，而那是落点与 inode 的唯一来源）。故任何"清理后都会在此累计"的笼统承诺，对以 TUI 为主的用户是会被证伪的。
+
+### 确定性放回（Deterministic Restore）
+按账本的落点映射把某次清理移入废纸篓的项**逐项 rename 回原址**，与「打开废纸篓让用户手动放回」相对。四条不可动摇的语义（`mc_core::restore`）：
+
+- **Trash-only**：`--permanent` 删除不可撤销，界面绝不承诺可放回。
+- **按 `run_id` 精确命中**：不用"最近一次"——账本是 CLI/GUI 共享文件，会被并发的终端清理劫持（`history::select_entry` 传 `None` 只是 CLI 无参 `undo` 的专用默认）。
+- **绝不覆盖原址**：原址存在任何条目即跳过，把选择权交回用户。
+- **无落点映射时降级到 Finder 手动放回**，不静默失败。
+
+**能否放回是此刻的物理事实，不是账本字段**：`restorable` 非空只说明清理当时捕获到了落点，对已清空的废纸篓恒为真。故界面用 `restore(dry_run=true)` 只读探测（与真实放回同一套判定，不存在第二套实现），而不是自己重写一遍存在性检查。
+
+### inode 身份证明（Inode Identity Proof）
+放回走 `fs::rename`，而 **rename 保持 inode 不变**，故「原址那个文件的 inode == 账本记录的 `trashed_ino`」**证明**它就是当初被删的那个、且已被放回（`RestoreStatus::AlreadyAtOriginal`）。
+
+这条判据存在的理由是把两个物理上相反的情形分开：「已被放回」与「废纸篓已清空」在只看落点时同值。**只判「原址存不存在」会主动骗人**——clean 删的正是缓存文件，App 下次启动几秒内就重建同名文件，于是"清空废纸篓（数据永久没了）+ App 重建"会被报成"可能已放回"，把用户往"你的东西还在"推。重建的新文件必然是不同 inode，冒充不了。同一思路也用在落点侧防 macOS 清空废纸篓后的名字复用。
+
+剩余诚实边界：inode 号在文件删除后可被回收，故极低概率下仍可能巧合命中同一号。文案用「已放回原处」这个可证实的表述，不加「绝对」「保证」这类强化词。
+
 ## 扫描与取消 (Scanning & Cancellation)
 
 ### 协作式取消（Cooperative Cancellation）
