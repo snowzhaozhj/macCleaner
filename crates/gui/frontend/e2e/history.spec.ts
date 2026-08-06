@@ -4,6 +4,7 @@ import {
   cleanResponse,
   cleanStream,
   defaultHandlers,
+  emptyRestoreReport,
   historyListing,
   historySummary,
   probeEntriesAll,
@@ -572,21 +573,34 @@ test("R7 混合结果：三类计数如实、跳过与失败分列、失败原�
   await expect(row.locator(".failures")).toContainText("跨卷 rename 失败");
 });
 
-test("R8 同一行连点撤销只发一次 undo", async ({ page }) => {
+test("R8 同一行连点撤销只发一次 undo（in-flight 期间就要挡住）", async ({ page }) => {
+  // 必须在**第一次 undo 仍在飞**的时候点第二下：撤销完成后按钮已消失，那时点不动
+  // 什么都证明不了——护栏会压在"按钮消失了"这个没有 bug 会去碰的地方（跨模型评审发现）。
+  // 故用 deferred 把 undo 悬停在途，连点两次，再放行。
   await installTauriMock(
     page,
     historyHandlers({
       list_history: { result: historyListing(oneRestorableEntry()) },
       probe_run: { result: probeSummary({ restored: 5 }) },
-      undo: { result: restoreReport({ restored: ["/cache/a"] }) },
+      undo: { deferred: "undo-inflight", result: restoreReport({ restored: ["/cache/a"] }) },
     }),
   );
   await gotoHistory(page);
   await expandRow(page, 0);
 
   const row = page.locator(".row").nth(0);
-  const btn = row.getByRole("button", { name: /撤销这次清理/ });
+  // 按 class 定位而非按可及名：撤销进行中名字会变成「撤销中…」，用 /撤销这次清理/ 过滤
+  // 会让 in-flight 期间的按钮"消失"，于是这条护栏压不到它要压的那个窗口。
+  const btn = row.locator("button.undo");
   await btn.click();
+  // 第一次已进入 invoke 并悬停；此刻按钮处于"撤销中…"且 disabled。
+  await expect(btn).toBeDisabled();
+  await expect(btn).toContainText("撤销中…");
+  // 强制第二次触发（绕过 disabled 也不得二次发 IPC——护栏在 runUndo 里，不只在属性上）。
+  await btn.dispatchEvent("click");
+  expect(await callsFor(page, "undo")).toHaveLength(1);
+
+  await releaseDeferred(page, "undo-inflight");
   await expect(row).toContainText("已放回 1 项");
   // 成功后按钮已消失；即便再触发也不得二次 restore（已放回的文件绝不再动）。
   await expect(btn).toHaveCount(0);
@@ -702,6 +716,93 @@ test("AE12/R7 探测—撤销落差：显式说明不一致并重新探测", asy
   await expect(row).toContainText("已重新探测");
   // 确实重探了（展开 1 次 + 撤销后 1 次）。
   await expect.poll(async () => (await callsFor(page, "probe_run")).length).toBe(2);
+});
+
+test("原址被占：说「仍在废纸篓、原位置已被占用」，不说成废纸篓已空", async ({ page }) => {
+  // SkippedTargetOccupied 的判定发生在落点 inode 校验**通过之后**（restore.rs:149-154），
+  // 即落点确实还在废纸篓。曾经这一档并进 gone，文案是「这些项已不在废纸篓」——一句
+  // 物理上说反的话，会让用户放弃仍能手动取回的数据（跨模型评审发现）。
+  await installTauriMock(
+    page,
+    historyHandlers({
+      list_history: { result: historyListing(oneRestorableEntry()) },
+      probe_run: { result: probeSummary({ skippedTargetOccupied: 5 }) },
+    }),
+  );
+  await gotoHistory(page);
+  const row = page.locator(".row").nth(0);
+  await expect(row).toContainText("原位置已被占用");
+  await expandRow(page, 0);
+
+  await expect(row).toContainText("仍在废纸篓");
+  await expect(row).toContainText("原位置已存在同名项");
+  // 极性锚点：绝不能出现「已不在废纸篓」这句相反的断言，也不该谎称已放回。
+  await expect(row).not.toContainText("已不在废纸篓");
+  await expect(row).not.toContainText("已放回原处");
+  // 不提供撤销（restore 绝不覆盖原址），但要给手动取回的出口。
+  await expect(row.getByRole("button", { name: /撤销这次清理/ })).toHaveCount(0);
+  await row.getByRole("button", { name: /可到废纸篓手动取回/ }).click();
+  expect(await callsFor(page, "open_trash")).toHaveLength(1);
+});
+
+test("空撤销报告：不冒充「已放回 0 项」，保留重试与废纸篓出口", async ({ page }) => {
+  // 本行来自某一时刻的快照，而账本可能已被更晚的清理改写：此时 undo 按契约回空报告。
+  // 曾经把它当成完成结果写进 undoResult，于是渲染成「已放回 0 项」且撤销入口消失，
+  // 用户既看不懂也没法重试（跨模型评审发现）。
+  await installTauriMock(
+    page,
+    historyHandlers({
+      list_history: { result: historyListing(oneRestorableEntry()) },
+      probe_run: { result: probeSummary({ restored: 5 }) },
+      undo: { result: emptyRestoreReport() },
+    }),
+  );
+  await gotoHistory(page);
+  await expandRow(page, 0);
+
+  const row = page.locator(".row").nth(0);
+  const btn = row.getByRole("button", { name: /撤销这次清理/ });
+  await btn.click();
+
+  await expect(row).toContainText("账本中已找不到这次清理的落点记录");
+  // 极性锚点：空报告不是「放回了 0 项」这个已完成的结果。
+  await expect(row).not.toContainText("已放回 0 项");
+  // 仍可重试（按钮没被吞掉），且有 Finder 降级出口。
+  await expect(btn).toBeVisible();
+  await row.getByRole("button", { name: /可到废纸篓查看是否还在/ }).click();
+  expect(await callsFor(page, "open_trash")).toHaveLength(1);
+});
+
+test("撤销后的重探不被在途旧探测挡住，旧结果不得覆盖新事实", async ({ page }) => {
+  // 展开触发重探(1)；在它仍在飞时点撤销，撤销后又触发重探(2)。
+  // 曾经 `if (probing) return` 会让重探(2)直接返回，随后重探(1)的旧结果写回，
+  // 把已撤销的行重新显示成「可放回 5 项」——探测结论覆盖物理事实（跨模型评审发现）。
+  await installTauriMock(page, {
+    ...defaultHandlers(),
+    list_history: { result: historyListing(oneRestorableEntry()) },
+    probe_runs: { result: probeEntriesAll(WINDOW_IDS, probeSummary({ restored: 5 })) },
+    probe_run: {
+      sequence: [
+        // 展开重探：悬停在途，直到撤销之后才放行——正是要压的那个窗口。
+        { deferred: "probe-stale", result: probeSummary({ restored: 5 }) },
+        // 撤销后重探：物理事实已变（文件已回到原处）。
+        { result: probeSummary({ alreadyAtOriginal: 5 }) },
+      ],
+    },
+    undo: { result: restoreReport({ restored: ["/a", "/b", "/c", "/d", "/e"] }) },
+  });
+  await gotoHistory(page);
+  const row = page.locator(".row").nth(0);
+  // 首屏批量探测已报可放回，故无需等展开的重探即可撤销。
+  await expect(row).toContainText("可放回 5 项");
+  await expandRow(page, 0);
+  await row.getByRole("button", { name: /撤销这次清理/ }).click();
+  await expect(row).toContainText("已放回 5 项");
+
+  // 此刻放行那个陈旧的展开重探：它的「可放回 5」绝不能盖掉撤销后的事实。
+  await releaseDeferred(page, "probe-stale");
+  await expect(row).toContainText("已放回原处");
+  await expect(row.locator(".status")).not.toContainText("可放回");
 });
 
 test("R11 界面任何位置不暗示永久删除可撤销", async ({ page }) => {

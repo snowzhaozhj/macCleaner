@@ -78,11 +78,33 @@ describe("rowState", () => {
     expect(s).toEqual({ kind: "restorable", count: 2 });
   });
 
-  it("原址被占（非已放回）不得被当成已放回", () => {
-    // SkippedTargetOccupied 的语义是"落点还在废纸篓、原址被占故不覆盖"，
-    // 与"已放回"是两件事。两者皆 0 → gone。
+  it("原址被占 → target-occupied，既不说成已放回、也不说成废纸篓已空", () => {
+    // SkippedTargetOccupied 的判定发生在落点 inode 校验**通过之后**
+    // （restore.rs:149-154），即落点确实还在废纸篓，只是原址被同名项占住故不覆盖。
+    //
+    // 这条曾经期望 gone——只想着"不得被当成已放回"，就塞进了兜底档，没注意 gone 的文案
+    // 「这些项已不在废纸篓」本身是一句物理上说反的话（跨模型评审发现）。测试把这个
+    // 错误期望钉死了，是「护栏压在没有 bug 会去碰的地方」的又一形态：判据（不是已放回）
+    // 与产物（说了什么）解耦，于是判据满足、产物在撒谎。
     const s = rowState(entry(2), probe({ skipped_target_occupied: 2, total_probed: 2 }));
-    expect(s).toEqual({ kind: "gone" });
+    expect(s).toEqual({ kind: "target-occupied", count: 2 });
+    // 不可撤销（restore 绝不覆盖原址），但数据还在——两件事都要成立。
+    expect(canUndo(s)).toBe(false);
+  });
+
+  it("可放回优先于原址被占（混合结果仍提供撤销）", () => {
+    const s = rowState(entry(5), probe({ restored: 2, skipped_target_occupied: 3 }));
+    expect(s).toEqual({ kind: "restorable", count: 2 });
+  });
+
+  it("原址被占优先于 gone 兜底：gone 是「以上皆非」，不是一个可以顺手塞的档", () => {
+    // 两者的物理事实相反：target-occupied 是落点**还在**废纸篓、already/gone 都不是。
+    // 把有确切含义的档并进兜底档，就是让兜底档的文案去描述它描述不了的世界。
+    const occupied = rowState(entry(3), probe({ skipped_target_occupied: 3 }));
+    const gone = rowState(entry(3), probe({ skipped_trash_missing: 3 }));
+    expect(occupied.kind).toBe("target-occupied");
+    expect(gone.kind).toBe("gone");
+    expect(occupied.kind).not.toBe(gone.kind);
   });
 
   it("窗口内尚无结果 → probing；窗口外 → unknown（两者必须可分）", () => {

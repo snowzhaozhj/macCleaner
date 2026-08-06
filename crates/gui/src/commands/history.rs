@@ -905,6 +905,13 @@ mod tests {
         let ledger = dir.path().join("history.jsonl");
         let a = restorable_entry("a", trash.path(), orig.path(), "a.txt");
         let b = restorable_entry("b", trash.path(), orig.path(), "b.txt");
+        // **b 的落点被删掉**：让 a 与 b 的物理状态不同（a 可放回、b 废纸篓已空）。
+        //
+        // 曾经这两条物理状态完全相同，于是「所有有映射的 run 共用同一份摘要」这个错误实现
+        // 也能全绿——判据压在了没有 bug 会去碰的地方（跨模型评审发现）。现实中这正是最危险的
+        // 串用方向：某行的落点已被清空，却拿到邻行「可放回」的结论，界面于是给出一个
+        // 会失败的撤销入口。
+        fs::remove_file(&b.restorable[0].trashed_to).unwrap();
         // 第三条无落点映射：批量版对它也须给全零摘要。
         write_ledger(&ledger, &[a, b, entry("c", HistoryCommand::Clean, 1, 3)]);
 
@@ -920,7 +927,13 @@ mod tests {
                 "批量与单条对同一 run_id 必须给出完全相同的摘要"
             );
         }
-        assert_eq!(batch[0].summary.restored, 1);
+        // 三条各不相同的物理事实，逐条钉住——任何"串用一份摘要"的实现都会在此变红。
+        assert_eq!(batch[0].summary.restored, 1, "a 的落点仍在废纸篓 → 可放回");
+        assert_eq!(batch[1].summary.restored, 0, "b 的落点已被删 → 不可放回");
+        assert_eq!(
+            batch[1].summary.skipped_trash_missing, 1,
+            "b 应报废纸篓中已无此项，而非沿用 a 的可放回结论"
+        );
         assert_eq!(batch[2].summary, ProbeSummary::default(), "无落点条目给全零");
     }
 

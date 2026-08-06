@@ -59,8 +59,20 @@
   const probe = $derived(reprobed ?? initialProbe);
   let probeError = $state<string | null>(null);
   let probing = $state(false);
+  /**
+   * 探测代次。**刻意不是 `$state`**：它只用于识别过期响应，不参与任何渲染，
+   * 做成响应式只会让读它的 `$derived`/`$effect` 无谓重算。
+   *
+   * 存在的理由是「最后发出的探测必须赢」。曾经用 `if (probing) return` 挡并发，
+   * 结果撤销后的重探被在途的旧探测挡掉、旧探测随后写回，把已撤销的行重新显示成
+   * 「可放回 N 项」——探测结论覆盖了物理事实（跨模型评审发现）。代次让新探测取代旧探测，
+   * 而不是被旧探测挡住。
+   */
+  let probeGen = 0;
   let undoing = $state(false);
   let undoResult = $state<RestoreReport | null>(null);
+  /** 撤销返回了空报告（run_id 未命中 / 无落点）：不是成功也不是失败，可重试。 */
+  let undoEmpty = $state(false);
   let undoError = $state<string | null>(null);
   /** 撤销时探测所承诺的可放回数，用于事后对账（R7/AE12）。 */
   let promisedAtUndo = $state(0);
@@ -83,21 +95,32 @@
   );
 
   /**
-   * 探测本行。`force` 用于撤销后重探（探测结果已过期）。
+   * 探测本行。`force` 用于展开与撤销后重探（探测结果已过期）。
    * 无落点映射的行**不发探测**——那是无需碰文件系统即可断言的事实。
+   *
+   * **强制重探不被在途探测挡住**，而是让新的一代取代旧的：撤销后必须重探，若被旧探测挡掉、
+   * 旧探测再写回，界面就会用撤销**之前**的结论描述撤销**之后**的世界。非强制探测（幂等补探）
+   * 仍在有结果时直接返回。
    */
   async function runProbe(force = false) {
     if (entry.restorable_total === 0) return;
-    if (probing) return;
     if (probe !== null && !force) return;
+    if (probing && !force) return;
+    probeGen += 1;
+    const gen = probeGen;
     probing = true;
     probeError = null;
     try {
-      reprobed = await probeRun(entry.run_id);
+      const result = await probeRun(entry.run_id);
+      // 更晚的探测已经发出：这份结果已是旧世界的快照，丢弃。
+      if (gen !== probeGen) return;
+      reprobed = result;
     } catch (e) {
+      if (gen !== probeGen) return;
       probeError = String(e);
     } finally {
-      probing = false;
+      // 只有最后一代才能落下 in-flight 标志，否则旧代的 finally 会把仍在飞的新探测标成已结束。
+      if (gen === probeGen) probing = false;
     }
   }
 
@@ -110,17 +133,28 @@
   /**
    * 撤销本行。至多发一次 IPC：`undoing` 挡住 in-flight 期间的重复点击，
    * `undoResult` 缓存**有实际放回**的结果——已放回的文件绝不二次 restore（R8）。
-   * 空报告不缓存，允许重试（同 Clean 路由的既有语义）。
+   *
+   * **空报告单独建档**（`undoEmpty`）：后端对 run_id 未命中 / 无落点按契约回空报告
+   * （`crates/gui/src/commands/undo.rs`），此时既没放回什么、也不是失败。曾经把它写进
+   * `undoResult`，于是 `counts.restored === 0` 被渲染成「已放回 0 项」、撤销入口也一并消失，
+   * 用户既看不懂也没法重试或转去 Finder（跨模型评审发现）。本行来自某一时刻的快照，
+   * 而账本可能已被更晚的清理改写——这条路径是真会走到的。
    */
   async function runUndo() {
     if (undoing || !undoable) return;
     if (undoResult !== null && undoResult.outcomes.length > 0) return;
     undoing = true;
     undoError = null;
+    undoEmpty = false;
     promisedAtUndo = restorableCount;
     try {
       const report = await undo(entry.run_id);
-      undoResult = report;
+      if (report.outcomes.length === 0) {
+        // 不缓存、不冒充结果：保留撤销入口允许重试，并给 Finder 降级路径。
+        undoEmpty = true;
+      } else {
+        undoResult = report;
+      }
       // 撤销后探测结果必然过期：重探使本行状态回到物理事实（也是落差提示的数据来源）。
       await runProbe(true);
     } catch (e) {
@@ -156,6 +190,8 @@
         <span class="ok">可放回 {status.count} 项</span>
       {:else if status.kind === "already-restored"}
         <span class="muted">已放回原处</span>
+      {:else if status.kind === "target-occupied"}
+        <span class="warn">原位置已被占用</span>
       {:else if status.kind === "gone"}
         <span class="muted">已无法自动放回</span>
       {:else if status.kind === "probe-error"}
@@ -201,6 +237,16 @@
         <p class="note">
           这些项已不在废纸篓，无法自动放回（可能已被清空废纸篓）。
         </p>
+      {:else if status.kind === "target-occupied"}
+        <!-- 落点仍在废纸篓（inode 校验已过），只是原址被同名项占住故不覆盖。
+             这与上面那句「已不在废纸篓」物理相反，故必须自己一档、自己一套文案：
+             用户的数据其实还能手动取回，说成「没了」会让他放弃它。 -->
+        <p class="warn">
+          这次清理的 {status.count} 项仍在废纸篓，但原位置已存在同名项，
+          故不会自动覆盖。<button class="link" onclick={onOpenTrash}>
+            可到废纸篓手动取回
+          </button>
+        </p>
       {/if}
 
       {#if probe !== null && probe.overlapping_later_runs.length > 0}
@@ -225,6 +271,17 @@
       <div class="undo-result" role="status" aria-live="polite">
         {#if undoError !== null}
           <p class="error-text" role="alert">撤销失败：{undoError}</p>
+        {:else if undoEmpty}
+          <!-- 空报告：账本里已没有这条 run 的落点映射（本行来自更早的快照，账本已被改写）。
+               不冒充「已放回 0 项」，也不吞掉撤销入口——上面的按钮仍在，可重试。 -->
+          <p class="warn">
+            账本中已找不到这次清理的落点记录（列表可能已过期，可刷新后重试）。<button
+              class="link"
+              onclick={onOpenTrash}
+            >
+              可到废纸篓查看是否还在
+            </button>
+          </p>
         {:else if counts !== null}
           <p class="line">
             已放回 <strong class="ok">{counts.restored}</strong> 项

@@ -10,6 +10,8 @@
  *   探测未回                       → 未知（不假称任何结论）
  *   探测 restored > 0             → 可撤销
  *   探测 already_at_original > 0  → 已放回原处（inode 证明）
+ *   探测 failed > 0               → 探测失败（没能判断成）
+ *   探测 target_occupied > 0      → 落点仍在废纸篓、原址被占
  *   皆无                          → 废纸篓中已无这些项
  */
 import type { HistorySummary, ProbeSummary } from "./ipc";
@@ -26,6 +28,16 @@ export type RowState =
   | { kind: "restorable"; count: number }
   /** 已被证明回到原处（inode 身份比对）。 */
   | { kind: "already-restored"; count: number }
+  /**
+   * 落点**仍在废纸篓**，但原址已被同名项占住，故不会自动覆盖。
+   *
+   * 必须与 `gone` 分档：`SkippedTargetOccupied` 的判定发生在落点 inode 校验**通过之后**
+   * （`crates/core/src/restore.rs:149-154`），即落点确实还在。把它并进 `gone` 会说出
+   * 「这些项已不在废纸篓」——一句物理上说反的话，会让用户放弃仍能手动取回的数据。
+   * 曾经并进 gone 过，且有一条只关心「不得被当成已放回」的测试把这个错误期望钉死了
+   * （跨模型评审发现）。
+   */
+  | { kind: "target-occupied"; count: number }
   /** 落点已不在废纸篓且证明不了已放回：确已无法自动放回。 */
   | { kind: "gone" }
   /**
@@ -65,6 +77,11 @@ export function rowState(
       kind: "probe-error",
       message: `${probe.failed} 项探测失败，无法判断是否还能放回`,
     };
+  }
+  // 落点仍在废纸篓、只是原址被占：与「废纸篓里已经没有了」是物理相反的两件事。
+  // 排在 gone 之前，因为 gone 是「以上皆非」的兜底断言，而这一档有确切的物理含义。
+  if (probe.skipped_target_occupied > 0) {
+    return { kind: "target-occupied", count: probe.skipped_target_occupied };
   }
   return { kind: "gone" };
 }

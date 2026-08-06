@@ -62,6 +62,14 @@
    * （探测没进列表期那一条是守住的，但账本被解析了 13 遍）。展开某行仍走单条 `probeRun` 重探。
    */
   let windowProbes = $state<Record<string, ProbeSummary>>({});
+  /**
+   * 快照代次。**刻意不是 `$state`**：只用于识别过期的批量探测响应，不参与渲染。
+   *
+   * 刷新会换掉整份快照，但上一份的 `probeRuns` 可能还在飞。它晚于新列表返回时若照样写入
+   * `windowProbes`，同一个 `run_id` 就会拿到**旧时刻**的可放回结论，界面于是用过期事实
+   * 为当前快照提供撤销判断（跨模型评审发现）。
+   */
+  let loadGen = 0;
   const truncated = $derived(
     listing !== null && listing.total_matched > listing.entries.length,
   );
@@ -82,15 +90,20 @@
   async function load() {
     error = null;
     setPhase("loading");
+    loadGen += 1;
+    const gen = loadGen;
     try {
       const result = await listHistory(LIMIT);
+      // 更晚的加载已经发出：这份列表已是旧世界的快照，丢弃（否则旧列表会盖掉新列表）。
+      if (gen !== loadGen) return;
       listing = result;
       loadedAt = Date.now() / 1000;
       windowProbes = {};
       setPhase(result.entries.length === 0 ? "empty" : "ready");
       // 首屏渲染已完成（相位已切 ready），探测在其后异步补上——不阻塞首屏（KTD3）。
-      void probeVisibleWindow(result.entries.slice(0, AUTO_PROBE_ROWS));
+      void probeVisibleWindow(result.entries.slice(0, AUTO_PROBE_ROWS), gen);
     } catch (e) {
+      if (gen !== loadGen) return;
       error = String(e);
       setPhase("error");
     }
@@ -99,12 +112,16 @@
   /**
    * 批量探测可视窗口。失败**静默降级**为"未探测"：展开该行会单独重探并如实报错，
    * 故此处不把一次批量失败升级成整屏错误横幅（列表本身的账本事实仍然成立）。
+   *
+   * `gen` 是发起时的快照代次：只有仍属于当前快照的结果才提交，避免旧快照的探测结论
+   * 落到新列表上。
    */
-  async function probeVisibleWindow(rows: HistoryListing["entries"]) {
+  async function probeVisibleWindow(rows: HistoryListing["entries"], gen: number) {
     const ids = rows.filter((e) => e.restorable_total > 0).map((e) => e.run_id);
     if (ids.length === 0) return;
     try {
       const results = await probeRuns(ids);
+      if (gen !== loadGen) return;
       const next: Record<string, ProbeSummary> = {};
       for (const r of results) next[r.run_id] = r.summary;
       windowProbes = next;
