@@ -5,13 +5,14 @@
   import Uninstall from "./routes/Uninstall.svelte";
   import Analyze from "./routes/Analyze.svelte";
   import Orphans from "./routes/Orphans.svelte";
+  import History from "./routes/History.svelte";
   import Onboarding from "./routes/Onboarding.svelte";
   import CommandPalette from "./lib/CommandPalette.svelte";
   import type { Command } from "./lib/palette";
   import { routeCommands } from "./lib/palette-registry.svelte";
 
   type Boot = "checking" | "onboarding" | "ready";
-  type Tab = "clean" | "purge" | "uninstall" | "analyze" | "orphans";
+  type Tab = "clean" | "purge" | "uninstall" | "analyze" | "orphans" | "history";
 
   /** statusbar 模式文案（新增 tab 只需补一行，不再叠三元链）。 */
   const TAB_LABELS: Record<Tab, string> = {
@@ -20,6 +21,7 @@
     uninstall: "卸载模式",
     analyze: "分析模式",
     orphans: "孤儿残留模式",
+    history: "历史模式",
   };
 
   let boot = $state<Boot>("checking");
@@ -38,6 +40,7 @@
     { id: "nav.uninstall", title: "卸载", keywords: ["uninstall", "xiezai"], run: () => (tab = "uninstall") },
     { id: "nav.analyze", title: "分析", keywords: ["analyze", "fenxi"], run: () => (tab = "analyze") },
     { id: "nav.orphans", title: "孤儿残留", keywords: ["orphans", "leftover", "guer", "canliu"], run: () => (tab = "orphans") },
+    { id: "nav.history", title: "历史", keywords: ["history", "ledger", "lishi", "zhangben", "undo"], run: () => (tab = "history") },
     { id: "act.trash", title: "打开废纸篓", keywords: ["trash", "feizhilou"], run: () => void openTrash() },
     { id: "act.fda", title: "打开磁盘访问权限设置", keywords: ["fda", "permission", "quanxian"], run: () => void openFdaSettings() },
   ];
@@ -123,6 +126,9 @@
         <button class="tab" class:active={tab === "orphans"} onclick={() => (tab = "orphans")}>
           孤儿残留
         </button>
+        <button class="tab" class:active={tab === "history"} onclick={() => (tab = "history")}>
+          历史
+        </button>
       </nav>
     {/if}
   </header>
@@ -142,8 +148,10 @@
       <Uninstall />
     {:else if tab === "analyze"}
       <Analyze />
-    {:else}
+    {:else if tab === "orphans"}
       <Orphans />
+    {:else}
+      <History />
     {/if}
   </main>
 
