@@ -2,6 +2,7 @@
 
 pub mod analyze;
 pub mod clean;
+pub mod history;
 pub mod orphans;
 pub mod permission;
 pub mod purge;
