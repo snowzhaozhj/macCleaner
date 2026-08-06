@@ -133,11 +133,16 @@ export function cleanResponse(
 
 /**
  * 一次撤销的报告（RestoreReport）。按 status 组装 outcomes；前端从 outcomes 派生计数。
- * `restored` 放回、`skipped` 原址占用跳过、`failed` 放回失败。
+ * `restored` 放回、`skipped` 原址占用跳过、`alreadyAtOriginal` 已在原处（inode 证明）、
+ * `failed` 放回失败。
+ *
+ * `alreadyAtOriginal` 与 `skipped` 必须能分别构造：二者在界面上是物理相反的两句话
+ * （「已放回原处」vs「原位置已被占用」），共用一个参数就测不出措辞被互换。
  */
 export function restoreReport(opts: {
   restored?: string[];
   skipped?: string[];
+  alreadyAtOriginal?: string[];
   failed?: string[];
 } = {}): RestoreReport {
   const mk = (paths: string[], status: RestoreStatus, error: string | null = null) =>
@@ -146,6 +151,7 @@ export function restoreReport(opts: {
     outcomes: [
       ...mk(opts.restored ?? [], "restored"),
       ...mk(opts.skipped ?? [], "skipped_target_occupied"),
+      ...mk(opts.alreadyAtOriginal ?? [], "already_at_original"),
       ...mk(opts.failed ?? [], "failed", "跨卷 rename 失败"),
     ],
     dry_run: false,

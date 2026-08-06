@@ -11,7 +11,13 @@
    * - uninstall 不传 `onUndo` → 只呈现既有「在访达中恢复」（开 Finder），行为不变。
    */
   import { formatBytes, summarizeReport } from "./format";
-  import { countRestore, type CleanReport, type RestoreReport, type RestoreStatus } from "./ipc";
+  import {
+    countRestore,
+    skippedOutcomes as pickSkipped,
+    type CleanReport,
+    type RestoreReport,
+    type RestoreStatus,
+  } from "./ipc";
   import PathText from "./PathText.svelte";
 
   let {
@@ -40,11 +46,7 @@
   const failedOutcomes = $derived(
     restoreResult?.outcomes.filter((o) => o.status === "failed") ?? [],
   );
-  const skippedOutcomes = $derived(
-    restoreResult?.outcomes.filter(
-      (o) => o.status === "skipped_target_occupied" || o.status === "skipped_trash_missing",
-    ) ?? [],
-  );
+  const skippedOutcomes = $derived(restoreResult ? pickSkipped(restoreResult) : []);
 
   async function handleUndo() {
     if (!onUndo || undoState === "running" || undoState === "done") return;
@@ -66,10 +68,22 @@
     }
   }
 
+  /**
+   * 跳过原因文案。`already_at_original` 与 `skipped_trash_missing` 在物理上相反
+   * （前者"回来了"、后者"没了"），故必须分别成句、绝不共用一句话。
+   */
   function skipLabel(status: RestoreStatus): string {
-    return status === "skipped_target_occupied"
-      ? "原位置已被占用（原文件未受影响）"
-      : "废纸篓中已无此项";
+    switch (status) {
+      case "skipped_target_occupied":
+        return "原位置已被占用（原文件未受影响）";
+      case "already_at_original":
+        return "已放回原处";
+      case "skipped_trash_missing":
+        return "废纸篓中已无此项";
+      default:
+        // 不假称"已安全跳过"：状态无法识别时如实说不知道（对齐 countRestore 的 unknown 口径）。
+        return "状态无法识别";
+    }
   }
 </script>
 
@@ -102,6 +116,10 @@
             <span class="muted">
               · 跳过 {counts.skipped} · 失败 {counts.failed}
             </span>
+          {/if}
+          {#if counts.unknown > 0}
+            <!-- 不静默：未识别状态如实披露，而非混进"已安全跳过"。 -->
+            <span class="muted">· {counts.unknown} 项状态无法识别</span>
           {/if}
         </p>
         {#if skippedOutcomes.length > 0}

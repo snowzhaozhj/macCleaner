@@ -108,12 +108,16 @@ export type CleanResponse = {
 
 /**
  * 单项恢复状态。逐字对齐 mc-core `RestoreStatus`（serde snake_case）。
- * skipped_* 表示安全跳过（原文件未受影响），与 failed 语义不同、视觉应分列。
+ * skipped_* 与 already_at_original 表示安全跳过（原文件未受影响），与 failed 语义不同、视觉应分列。
+ *
+ * `already_at_original` 与 `skipped_trash_missing` **物理上相反**：前者是"文件已回到原处"
+ * （由 inode 身份比对证明），后者是"文件确已消失"。合并渲染即误导用户，措辞不得互换。
  */
 export type RestoreStatus =
   | "restored"
   | "skipped_target_occupied"
   | "skipped_trash_missing"
+  | "already_at_original"
   | "failed";
 
 export type RestoreOutcome = {
@@ -133,21 +137,61 @@ export type RestoreReport = {
   dry_run: boolean;
 };
 
-/** 从 RestoreReport.outcomes 派生放回/跳过/失败计数（Rust 的计数方法不过 IPC）。 */
+/**
+ * 从 RestoreReport.outcomes 派生各类计数（Rust 的计数方法不过 IPC）。
+ *
+ * **对每个已知状态显式分支，不留 `else` 兜底**。曾经的实现是"restored / failed 各一支，
+ * 其余一律 skipped"——于是 core 加 `already_at_original` 时它被默默归入跳过，编译不报错、
+ * 测试不变红，一个物理上相反的事实被无声吞掉。故未识别的状态计入 `unknown` 并由界面如实披露：
+ * 宁可说"有 N 项状态无法识别"，也不假称它们被安全跳过了。
+ *
+ * `alreadyAtOriginal` 是 `skipped` 的**子集**（与 Rust `skipped_count` 同口径：它不是失败，
+ * 本次也确实没放回任何东西），单列出来供界面把"已回到原处"与"确已消失"分开表述。
+ */
 export function countRestore(report: RestoreReport): {
   restored: number;
   skipped: number;
+  alreadyAtOriginal: number;
   failed: number;
+  unknown: number;
 } {
   let restored = 0;
   let skipped = 0;
+  let alreadyAtOriginal = 0;
   let failed = 0;
+  let unknown = 0;
   for (const o of report.outcomes) {
-    if (o.status === "restored") restored += 1;
-    else if (o.status === "failed") failed += 1;
-    else skipped += 1; // skipped_target_occupied | skipped_trash_missing
+    switch (o.status) {
+      case "restored":
+        restored += 1;
+        break;
+      case "failed":
+        failed += 1;
+        break;
+      case "skipped_target_occupied":
+      case "skipped_trash_missing":
+        skipped += 1;
+        break;
+      case "already_at_original":
+        alreadyAtOriginal += 1;
+        skipped += 1;
+        break;
+      default:
+        unknown += 1;
+        break;
+    }
   }
-  return { restored, skipped, failed };
+  return { restored, skipped, alreadyAtOriginal, failed, unknown };
+}
+
+/** 一次撤销里"安全跳过"的逐项结果（含已在原处），供界面与 failed 分列渲染。 */
+export function skippedOutcomes(report: RestoreReport): RestoreOutcome[] {
+  return report.outcomes.filter(
+    (o) =>
+      o.status === "skipped_target_occupied" ||
+      o.status === "skipped_trash_missing" ||
+      o.status === "already_at_original",
+  );
 }
 
 /**

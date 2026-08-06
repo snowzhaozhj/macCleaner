@@ -82,20 +82,62 @@ fn render(report: &restore::RestoreReport, entry: &HistoryEntry) {
     for o in &report.outcomes {
         match o.status {
             RestoreStatus::Restored => {}
-            RestoreStatus::SkippedTargetOccupied => {
-                println!("  跳过（原址已存在，未覆盖）：{}", o.original.display());
-            }
-            RestoreStatus::SkippedTrashMissing => {
-                println!("  跳过（废纸篓中已无此项）：{}", o.original.display());
-            }
             RestoreStatus::Failed => {
                 let reason = o.error.as_deref().unwrap_or("未知错误");
                 println!("  失败：{}（{reason}）", o.original.display());
             }
+            other => println!("  跳过（{}）：{}", skip_reason(other), o.original.display()),
         }
     }
 
     if skipped > 0 || failed > 0 {
         println!("\n共跳过 {skipped} 项，失败 {failed} 项。");
+    }
+}
+
+/// 跳过原因的文案。拆成纯函数只为**可测**：文案是安全承载的，
+/// 「已放回原处」与「废纸篓中已无此项」在物理上相反，混用即误导用户（见 `RestoreStatus` 的文档）。
+///
+/// `Restored`/`Failed` 不经此处（它们不是跳过），返回兜底串而非 panic——渲染层不该因文案分类而崩。
+fn skip_reason(status: RestoreStatus) -> &'static str {
+    match status {
+        RestoreStatus::SkippedTargetOccupied => "原址已存在，未覆盖",
+        // 曾与下一支合并打印「废纸篓中已无此项」——技术上为真（落点确实没了），语义上误导：
+        // 这一项其实已经回到原处了。inode 比对证明了这一点，故如实说。
+        RestoreStatus::AlreadyAtOriginal => "已放回原处",
+        RestoreStatus::SkippedTrashMissing => "废纸篓中已无此项",
+        RestoreStatus::Restored | RestoreStatus::Failed => "未跳过",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 四类跳过文案各不相同，且**极性正确**——`AlreadyAtOriginal` 必须表述为"回来了"，
+    /// 不得复用"废纸篓中已无此项"这句在物理上相反的话（U2/KTD2）。
+    #[test]
+    fn skip_reason_distinguishes_already_restored_from_gone() {
+        let already = skip_reason(RestoreStatus::AlreadyAtOriginal);
+        let missing = skip_reason(RestoreStatus::SkippedTrashMissing);
+
+        assert_eq!(already, "已放回原处");
+        assert_ne!(already, missing, "两者物理上相反，文案不得相同");
+        // 极性锚点：只断言「含某词」挡不住一句反转的话，故同时断言不该出现的表述。
+        assert!(already.contains("已放回"), "应说出「已放回」这个可证实的事实");
+        assert!(
+            !already.contains("已无") && !already.contains("废纸篓"),
+            "不得暗示文件已不在：{already}"
+        );
+        assert!(missing.contains("已无"), "确已消失的项应如实说没了：{missing}");
+        assert!(!missing.contains("已放回"), "不得暗示已放回：{missing}");
+    }
+
+    #[test]
+    fn skip_reason_covers_target_occupied() {
+        let occupied = skip_reason(RestoreStatus::SkippedTargetOccupied);
+        assert!(occupied.contains("未覆盖"), "应说明未覆盖用户现有文件");
+        assert_ne!(occupied, skip_reason(RestoreStatus::AlreadyAtOriginal));
+        assert_ne!(occupied, skip_reason(RestoreStatus::SkippedTrashMissing));
     }
 }
