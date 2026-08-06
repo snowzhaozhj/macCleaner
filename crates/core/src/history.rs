@@ -19,12 +19,19 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{CleanReport, ScanItem};
 
-/// 账本记录的命令类型。序列化为小写字符串（`"clean"` / `"purge"`），便于人读与外部消费。
+/// 账本记录的命令类型。序列化为小写字符串（`"clean"` / `"purge"` / `"orphans"`），
+/// 便于人读与外部消费。
+///
+/// `Orphans` 是后加的：孤儿清理此前被错记为 `Clean`，而 `maccleaner history` 与
+/// `maccleaner undo` 都用 `label()` 渲染类型列——即用户今天就在 CLI 里看到孤儿清理显示为
+/// "clean"。旧账本行不含 `"orphans"` 值，故加变体对读旧行完全兼容；反向（旧版本二进制读到
+/// 新写的 `"orphans"` 行）会当作坏行跳过，即降级为少显示一条，不是崩溃或误恢复。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HistoryCommand {
     Clean,
     Purge,
+    Orphans,
 }
 
 impl HistoryCommand {
@@ -33,6 +40,7 @@ impl HistoryCommand {
         match self {
             HistoryCommand::Clean => "clean",
             HistoryCommand::Purge => "purge",
+            HistoryCommand::Orphans => "orphans",
         }
     }
 }
@@ -204,12 +212,26 @@ pub fn record_run(
     items: &[&ScanItem],
     report: &CleanReport,
 ) -> Option<String> {
+    record_run_at(command, items, report, &default_path())
+}
+
+/// `record_run` 的可注入落点版本：调用方给定账本路径。
+///
+/// 存在的唯一理由是**可测**——`record_run` 恒写 `~/.local/state`，任何验证「写进去的条目长什么样」
+/// 的测试都会污染开发者自己的真实账本。旁路观测语义与 `record_run` 完全一致（无成功项不写、
+/// 写失败只 warn），两者共用同一实现，故测这一个就等于测了那一个。
+#[must_use]
+pub fn record_run_at(
+    command: HistoryCommand,
+    items: &[&ScanItem],
+    report: &CleanReport,
+    path: &Path,
+) -> Option<String> {
     if report.success_count == 0 {
         return None;
     }
     let entry = HistoryEntry::from_report(command, items, report);
-    let path = default_path();
-    match record(&entry, &path) {
+    match record(&entry, path) {
         Ok(()) => Some(entry.run_id),
         Err(e) => {
             log::warn!("写入清理账本失败（已忽略，不影响清理结果）: {e:?}");
@@ -447,9 +469,102 @@ mod tests {
         assert_eq!(entry.deleted_paths.len(), 3);
     }
 
+    // --- HistoryCommand::Orphans（U1）：修正孤儿清理今天在 CLI 里被错标为 clean ---
+
     #[test]
-    fn load_old_entry_without_restorable_field_defaults_empty() {
-        // 保护 #24 已写入的历史账本：不含 restorable 字段的旧行必须能加载，restorable 为空。
+    fn orphans_command_roundtrips_as_lowercase_string() {
+        let entry = HistoryEntry {
+            run_id: "orph-1".into(),
+            timestamp: 7,
+            command: HistoryCommand::Orphans,
+            freed: 8,
+            count: 1,
+            categories: vec![],
+            deleted_paths: vec![PathBuf::from("/o/x")],
+            restorable: vec![],
+        };
+        let line = serde_json::to_string(&entry).unwrap();
+        assert!(
+            line.contains("\"command\":\"orphans\""),
+            "孤儿清理应序列化为 \"orphans\": {line}"
+        );
+        let back: HistoryEntry = serde_json::from_str(&line).unwrap();
+        assert_eq!(entry, back, "序列化-反序列化应完全往返");
+    }
+
+    #[test]
+    fn label_covers_every_command_variant() {
+        assert_eq!(HistoryCommand::Clean.label(), "clean");
+        assert_eq!(HistoryCommand::Purge.label(), "purge");
+        assert_eq!(HistoryCommand::Orphans.label(), "orphans");
+    }
+
+    #[test]
+    fn old_clean_and_purge_lines_still_load_after_adding_orphans() {
+        // 向后兼容：加变体不得影响已写入的旧行（含 #24 那批无 restorable 字段的）。
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let old_clean = r#"{"run_id":"c-1","timestamp":1,"command":"clean","freed":1,"count":1,"categories":[],"deleted_paths":["/a"]}"#;
+        let old_purge = r#"{"run_id":"p-1","timestamp":2,"command":"purge","freed":2,"count":1,"categories":[],"deleted_paths":["/b"]}"#;
+        std::fs::write(&path, format!("{old_clean}\n{old_purge}\n")).unwrap();
+
+        let loaded = load(&path);
+        assert_eq!(loaded.len(), 2, "旧的 clean/purge 行应照常加载");
+        assert_eq!(loaded[0].command, HistoryCommand::Clean);
+        assert_eq!(loaded[1].command, HistoryCommand::Purge);
+        assert!(loaded[0].restorable.is_empty());
+    }
+
+    #[test]
+    fn record_run_at_writes_the_given_command_type() {
+        // record_run_at 的存在理由：验证「写进账本的条目类型是调用方给的那个」而不污染真实账本。
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let it = item("/o/com.foo.app", 100, "孤儿残留");
+        let mut report = CleanReport::default();
+        report.add(CleanedItem {
+            path: it.path.clone(),
+            size: 100,
+            success: true,
+            error: None,
+            trashed_to: None,
+            trashed_ino: None,
+        });
+
+        let run_id = record_run_at(HistoryCommand::Orphans, &[&it], &report, &path);
+        assert!(run_id.is_some(), "有成功项应写入并回传 run_id");
+
+        let loaded = load(&path);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            loaded[0].command,
+            HistoryCommand::Orphans,
+            "孤儿清理必须记为 Orphans——记成 Clean 就是 CLI 今天在展示的那个谎"
+        );
+    }
+
+    #[test]
+    fn record_run_at_writes_nothing_when_no_item_succeeded() {
+        // 旁路观测语义：无成功项不写、不报错（与 record_run 同一实现）。
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let it = item("/o/x", 10, "孤儿残留");
+        let mut report = CleanReport::default();
+        report.add(CleanedItem {
+            path: it.path.clone(),
+            size: 10,
+            success: false,
+            error: Some("权限不足".into()),
+            trashed_to: None,
+            trashed_ino: None,
+        });
+
+        assert!(record_run_at(HistoryCommand::Orphans, &[&it], &report, &path).is_none());
+        assert!(!path.exists(), "无成功项不应建出账本文件");
+    }
+
+    #[test]
+    fn load_old_entry_without_restorable_field_defaults_empty() {        // 保护 #24 已写入的历史账本：不含 restorable 字段的旧行必须能加载，restorable 为空。
         let dir = tempdir().unwrap();
         let path = dir.path().join("history.jsonl");
         let old_line = r#"{"run_id":"old-1","timestamp":100,"command":"clean","freed":42,"count":1,"categories":[],"deleted_paths":["/old/x"]}"#;

@@ -54,8 +54,9 @@ pub async fn scan_orphans(app: AppHandle) -> Result<ScanResult, String> {
 /// `confirm_token`：**后端二次校验**——含 `Risky` 项须携带有效确认口令方可删除。核心保证
 /// 孤儿分级只到 Moderate + Safe、永不 Risky，故此闸对孤儿的真实批次恒放行；仍保留是纵深
 /// 防御，防前端 bug/直连 IPC 注入 Risky 项绕过（KTD5，与 clean/purge/uninstall 三处删除闸一致）。
-/// 删除成功写账本、回传 `run_id` 供回执一键撤销（KTD4：复用 `HistoryCommand::Clean`——
-/// 撤销按 `run_id` + inode 确定性放回，与命令类型无关；孤儿删除本质即「移废纸篓」）。
+/// 删除成功写账本、回传 `run_id` 供回执一键撤销。账本记 `HistoryCommand::Orphans`
+/// （撤销按 `run_id` + inode 确定性放回，与命令类型无关；类型只影响展示，故必须如实——
+/// 曾错记为 `Clean`，使 `maccleaner history` 把孤儿清理显示成 "clean"）。
 #[tauri::command]
 pub async fn clean_orphans(
     app: AppHandle,
@@ -82,11 +83,23 @@ pub async fn clean_orphans(
         let report =
             Engine::clean(&refs, DeleteMode::Trash, &reporter).map_err(|e| format!("清理失败: {e}"))?;
         // 旁路写账本 + 回传 run_id（无成功项/写失败 → None，前端不显撤销）。
-        let run_id = history::record_run(HistoryCommand::Clean, &refs, &report);
+        let run_id = record_orphans_run(&refs, &report, &history::default_path());
         Ok(CleanResponse { report, run_id })
     })
     .await
     .map_err(|e| format!("清理线程异常: {e}"))?
+}
+
+/// 把孤儿清理写进账本（`HistoryCommand::Orphans`）。
+///
+/// 拆成带落点参数的独立函数只为**可测**：命令层恒传 `history::default_path()`，测试传临时文件，
+/// 于是「孤儿清理记的是哪个命令类型」这条断言能压到真实调用路径上，而不是压一个复述常量的测试。
+fn record_orphans_run(
+    items: &[&ScanItem],
+    report: &mc_core::models::CleanReport,
+    ledger_path: &std::path::Path,
+) -> Option<String> {
+    history::record_run_at(HistoryCommand::Orphans, items, report, ledger_path)
 }
 
 #[cfg(test)]
@@ -146,5 +159,43 @@ mod tests {
         assert!(select_by_paths(&scan, &HashSet::new()).is_empty());
         let unknown: HashSet<PathBuf> = ["/does-not-exist"].iter().map(PathBuf::from).collect();
         assert!(select_by_paths(&scan, &unknown).is_empty());
+    }
+
+    /// U1/KTD5：孤儿清理写进账本的命令类型必须是 `Orphans`。
+    ///
+    /// 此前写的是 `Clean`，而 `maccleaner history` / `undo` 都用 `command.label()` 渲染类型列——
+    /// 即孤儿清理在 CLI 里现在就显示为 "clean"。历史面加类型列会让这个谎多一个展示面。
+    #[test]
+    fn orphans_cleanup_is_recorded_as_orphans_not_clean() {
+        use mc_core::history;
+        use mc_core::models::{CleanReport, CleanedItem};
+        use tempfile::tempdir;
+
+        let dir = tempdir().unwrap();
+        let ledger = dir.path().join("history.jsonl");
+        let it = item("/o/com.foo.app", SafetyLevel::Safe);
+        let mut report = CleanReport::default();
+        report.add(CleanedItem {
+            path: it.path.clone(),
+            size: 100,
+            success: true,
+            error: None,
+            trashed_to: Some(PathBuf::from("/T/com.foo.app")),
+            trashed_ino: Some(42),
+        });
+
+        let run_id = record_orphans_run(&[&it], &report, &ledger);
+        assert!(run_id.is_some(), "有成功项应写账本并回传 run_id 供回执撤销");
+
+        let loaded = history::load(&ledger);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            loaded[0].command,
+            mc_core::history::HistoryCommand::Orphans,
+            "孤儿清理不得记为 clean——类型只影响展示，故必须如实"
+        );
+        assert_eq!(loaded[0].command.label(), "orphans", "CLI 类型列应显示 orphans");
+        // 撤销锚点不受类型修正影响：restorable 映射照常建立。
+        assert_eq!(loaded[0].restorable.len(), 1, "落点映射与命令类型无关，应照常捕获");
     }
 }
