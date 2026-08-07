@@ -108,12 +108,16 @@ export type CleanResponse = {
 
 /**
  * 单项恢复状态。逐字对齐 mc-core `RestoreStatus`（serde snake_case）。
- * skipped_* 表示安全跳过（原文件未受影响），与 failed 语义不同、视觉应分列。
+ * skipped_* 与 already_at_original 表示安全跳过（原文件未受影响），与 failed 语义不同、视觉应分列。
+ *
+ * `already_at_original` 与 `skipped_trash_missing` **物理上相反**：前者是"文件已回到原处"
+ * （由 inode 身份比对证明），后者是"文件确已消失"。合并渲染即误导用户，措辞不得互换。
  */
 export type RestoreStatus =
   | "restored"
   | "skipped_target_occupied"
   | "skipped_trash_missing"
+  | "already_at_original"
   | "failed";
 
 export type RestoreOutcome = {
@@ -133,21 +137,96 @@ export type RestoreReport = {
   dry_run: boolean;
 };
 
-/** 从 RestoreReport.outcomes 派生放回/跳过/失败计数（Rust 的计数方法不过 IPC）。 */
+/**
+ * 从 RestoreReport.outcomes 派生各类计数（Rust 的计数方法不过 IPC）。
+ *
+ * **对每个已知状态显式分支，不留 `else` 兜底**。曾经的实现是"restored / failed 各一支，
+ * 其余一律 skipped"——于是 core 加 `already_at_original` 时它被默默归入跳过，编译不报错、
+ * 测试不变红，一个物理上相反的事实被无声吞掉。故未识别的状态计入 `unknown` 并由界面如实披露：
+ * 宁可说"有 N 项状态无法识别"，也不假称它们被安全跳过了。
+ *
+ * `alreadyAtOriginal` 是 `skipped` 的**子集**（与 Rust `skipped_count` 同口径：它不是失败，
+ * 本次也确实没放回任何东西），单列出来供界面把"已回到原处"与"确已消失"分开表述。
+ */
 export function countRestore(report: RestoreReport): {
   restored: number;
   skipped: number;
+  alreadyAtOriginal: number;
   failed: number;
+  unknown: number;
 } {
   let restored = 0;
   let skipped = 0;
+  let alreadyAtOriginal = 0;
   let failed = 0;
+  let unknown = 0;
   for (const o of report.outcomes) {
-    if (o.status === "restored") restored += 1;
-    else if (o.status === "failed") failed += 1;
-    else skipped += 1; // skipped_target_occupied | skipped_trash_missing
+    switch (o.status) {
+      case "restored":
+        restored += 1;
+        break;
+      case "failed":
+        failed += 1;
+        break;
+      case "skipped_target_occupied":
+      case "skipped_trash_missing":
+        skipped += 1;
+        break;
+      case "already_at_original":
+        alreadyAtOriginal += 1;
+        skipped += 1;
+        break;
+      default:
+        unknown += 1;
+        break;
+    }
   }
-  return { restored, skipped, failed };
+  return { restored, skipped, alreadyAtOriginal, failed, unknown };
+}
+
+/** 一次撤销里"安全跳过"的逐项结果（含已在原处），供界面与 failed 分列渲染。 */
+export function skippedOutcomes(report: RestoreReport): RestoreOutcome[] {
+  return report.outcomes.filter(
+    (o) =>
+      o.status === "skipped_target_occupied" ||
+      o.status === "skipped_trash_missing" ||
+      o.status === "already_at_original",
+  );
+}
+
+/**
+ * 一次撤销里放回失败的逐项结果。
+ *
+ * 与 `skippedOutcomes` 成对：两者合起来是 `RestoreStatus` 在前端的**唯一**归类点。
+ * 曾经这一侧在 `CleanReceipt` 与 `HistoryRow` 里各自内联匹配 `"failed"` 字面量——
+ * 正是 `countRestore` 改写要堵的那个洞（状态判定散落在多个消费面）在另一侧的残留。
+ */
+export function failedOutcomes(report: RestoreReport): RestoreOutcome[] {
+  return report.outcomes.filter((o) => o.status === "failed");
+}
+
+/**
+ * 逐项跳过原因的文案。**每个消费面都必须逐项显示它。**
+ *
+ * `skippedOutcomes` 刻意把三种状态并成一档（它们都属"原文件未受影响"），但
+ * `already_at_original`（东西回来了）与 `skipped_trash_missing`（东西没了）在物理上相反。
+ * 只列路径不列原因，这两者在界面上就长得一模一样——正是本轮所有工作要分开的那两句话。
+ *
+ * 提到共享模块是因为它曾内联在 `CleanReceipt` 里、且两侧都无测试；Rust 那边的孪生
+ * （`cli/src/commands/undo.rs` 的 `skip_reason`）早就为此拆成了纯函数并带极性断言。
+ */
+export function skipLabel(status: RestoreStatus): string {
+  switch (status) {
+    case "skipped_target_occupied":
+      return "原位置已被占用（原文件未受影响）";
+    case "already_at_original":
+      return "已放回原处";
+    case "skipped_trash_missing":
+      return "废纸篓中已无此项";
+    default:
+      // 不假称"已安全跳过"：状态无法识别时如实说不知道（对齐 countRestore 的 unknown 口径）。
+      return "状态无法识别";
+  }
 }
 
 /**
@@ -372,6 +451,116 @@ export type LargeFileReport = {
  */
 export function largeFiles(limit: number): Promise<LargeFileReport> {
   return invoke<LargeFileReport>("large_files", { limit });
+}
+
+// ---- 清理历史（账本回看 + 按需探测）----
+
+/** 一次清理里某个分类的回收小结（后端 `CategorySummary` 的投影）。 */
+export type CategorySummary = {
+  name: string;
+  size: number;
+  count: number;
+};
+
+/**
+ * 一次清理在历史列表里的摘要。**故意不含路径清单**——一次 clean 可产生上万条路径，
+ * 整本回传约 27 MiB，而列表一个字段都用不到（后端 `HistorySummary`）。
+ *
+ * `command` 是展示串（`"clean"` / `"purge"` / `"orphans"`）而非联合类型：后端新增命令类型时
+ * 界面照常显示，不会因前端不认识这个值而炸。
+ *
+ * `restorable_total` 只说明**清理当时**捕获到了落点，**不说明此刻还能放回**——那要
+ * `probeRun` 探测（账本里的映射对已清空的废纸篓恒为真）。但 `=== 0` 是个无需探测即可断言
+ * 的事实：没有映射就一定无法自动放回。
+ */
+export type HistorySummary = {
+  run_id: string;
+  timestamp: number;
+  command: string;
+  freed: number;
+  count: number;
+  categories: CategorySummary[];
+  restorable_total: number;
+};
+
+/**
+ * 历史列表返回体。`total_matched > entries.length` 即被 limit 截断，UI 必须显式披露
+ * （同 `LargeFileReport` 的先例）；`skipped_lines > 0` 表示账本里有无法解析的行，也须如实告知。
+ */
+export type HistoryListing = {
+  entries: HistorySummary[];
+  total_matched: number;
+  skipped_lines: number;
+  ledger_path: string;
+};
+
+/** 探测中失败的一项（只有原址，无落点——落点路径不出 IPC）。 */
+export type ProbeFailure = {
+  original: string;
+  reason: string;
+};
+
+/**
+ * 与某条清理存在原址重叠的**更晚**一次清理。撤销较早那条会占住原址，
+ * 使这一条再也无法自动放回（`restore` 绝不覆盖原址）——界面须在展开时提示此后果。
+ */
+export type OverlappingRun = {
+  run_id: string;
+  timestamp: number;
+  overlapping_count: number;
+};
+
+/**
+ * 一次只读探测的投影结果（后端 `ProbeSummary`）。逐项完整路径不出 IPC，只有
+ * `failure_sample` 带原址且有条数上限。
+ *
+ * `already_at_original` 与 `skipped_trash_missing` **物理上相反**：前者由 inode 身份比对
+ * 证明"文件已回到原处"，后者是"文件确已消失"。界面必须分开表述。
+ */
+export type ProbeSummary = {
+  restored: number;
+  already_at_original: number;
+  skipped_target_occupied: number;
+  skipped_trash_missing: number;
+  failed: number;
+  total_probed: number;
+  failure_sample: ProbeFailure[];
+  sample_truncated: boolean;
+  overlapping_later_runs: OverlappingRun[];
+};
+
+/**
+ * 读清理账本，倒序返回最新 `limit` 条摘要。**不做任何文件系统探测**——
+ * 故打开历史面的成本与落点状态无关，"此刻能否放回"另经 `probeRun` 按需取得。
+ */
+export function listHistory(limit: number): Promise<HistoryListing> {
+  return invoke<HistoryListing>("list_history", { limit });
+}
+
+/**
+ * 只读探测某次清理此刻是否仍可放回（`restore(dry_run=true)`，**不移动任何文件**）。
+ *
+ * 与真实放回走完全相同的判定，故不存在第二套"能不能放回"的实现。撤销仍走 `undo(runId)`。
+ */
+export function probeRun(runId: string): Promise<ProbeSummary> {
+  return invoke<ProbeSummary>("probe_run", { runId });
+}
+
+/** 一条批量探测结果（带 `run_id` 锚点，前端按行对号入座，不依赖返回顺序）。 */
+export type ProbeEntry = {
+  run_id: string;
+  summary: ProbeSummary;
+};
+
+/**
+ * 批量只读探测一批 `run_id`（可视窗口）。**不移动任何文件**。
+ *
+ * 与逐行各发一次 `probeRun` 的差别在**账本被解析几次**：这里一次，那里 N 次——每次都要
+ * 反序列化每条记录的两份完整路径清单，首屏 12 行即 12 次全量解析且并发跑，峰值内存是
+ * 账本体积的 12 倍。判定逻辑与单条版在后端共用同一个函数，不是第二套实现。
+ */
+export function probeRuns(runIds: string[]): Promise<ProbeEntry[]> {
+  return invoke<ProbeEntry[]>("probe_runs", { runIds });
 }
 
 /**

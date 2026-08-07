@@ -22,6 +22,9 @@ log = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
+# 只用于序列化边界断言（KTD3：摘要/探测的返回体不得含路径清单）——生产代码经 tauri 的
+# serde 集成，不直接依赖 serde_json。
+serde_json = { workspace = true }
 
 [lints]
 workspace = true

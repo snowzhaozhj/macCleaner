@@ -24,9 +24,12 @@ import type {
   CleanReport,
   CleanResponse,
   FdaStatus,
+  HistoryListing,
+  ProbeEntry,
   LargeFileReport,
   NodeAttribution,
   PathSafety,
+  ProbeSummary,
   ProgressEvent,
   RestoreReport,
   ScanResult,
@@ -59,6 +62,9 @@ type CommandResultMap = {
   open_trash: void | null;
   undo: RestoreReport;
   reveal_in_finder: void | null;
+  list_history: HistoryListing;
+  probe_run: ProbeSummary;
+  probe_runs: ProbeEntry[];
   "plugin:dialog|open": string | null;
   "plugin:path|resolve_directory": string;
 };
