@@ -4,18 +4,19 @@
 //! 经 `crate::progress::transition_to_sorting` 过渡到 Sorting。
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 
 use crossbeam_channel::Receiver;
 use mc_core::engine::Engine;
-use mc_core::models::{DeleteMode, DirNode, SafetyLevel, ScanItem};
+use mc_core::history::{self, HistoryCommand};
+use mc_core::models::{CleanReport, DeleteMode, DirNode, SafetyLevel, ScanItem};
 use mc_core::progress::{AnalyzeEvent, ProgressEvent, ProgressReporter};
 use mc_core::rules::deletion_evidence_for_paths;
 
-use crate::app::{self, App, AppState, ConfirmItem, PendingAnalyzerDelete};
+use crate::app::{self, ActiveCommand, App, AppState, ConfirmItem, PendingAnalyzerDelete};
 use crate::event::EventHandler;
 use crate::reporter::TuiReporter;
 use mc_core::IncrementalTreeBuilder;
@@ -41,6 +42,49 @@ fn scan_items_from_confirm(list: &[ConfirmItem]) -> Vec<ScanItem> {
                 .with_evidence(item.impact.clone(), item.recovery.clone())
         })
         .collect()
+}
+
+/// 本次删除该以哪个命令类型写账本；`None` 表示**显式不记录**。
+///
+/// 穷尽匹配 `ActiveCommand` 四个变体（刻意不写 `_ =>` 兜底）：新增变体时编译期报错，
+/// 强制重新作出"记不记、记成什么"的决定，而不是靠兜底分支静默继承（R5）。
+///
+/// `Uninstall`/`Analyze` 返回 `None` 不是遗漏，别顺手补上（KTD1）：
+/// - 三面的 uninstall（CLI/GUI/TUI）今天都不写账本，GUI 分析器删除也不写。单给 TUI 补上，
+///   会把一个"按命令类型划分"的统一缺口，换成一个"按界面划分"的新不对等——正是本轮要消灭的病。
+/// - 账本的类型列必须诚实：clean/purge 确实来自 `Engine::scan_clean`/`scan_purge`，记为
+///   `Clean`/`Purge` 是可证的；分析器删除没有诚实的既有变体可用，而为它新增变体等于默认了
+///   "它该被记录"这个尚未成立的前提。跨三面的 uninstall/analyze 记录留作独立工作线。
+///
+/// **`None` 入参同样返回 `None`**，且这是真实会走到的分支而非防御性摆设：
+/// `progress::transition_to_sorting` 在 finalize 时把 `active_command` 清成 `None`，而两条
+/// 分析器删除路径都发生在它之后——即分析器删除实际是以 `None` 抵达这里的（计划正文说它
+/// 以 `Some(Analyze)` 抵达，与代码不符，此处按代码事实处理）。两者都映射到"不记录"，
+/// 故结论不变；`Analyze` 分支则作为 fail-closed 的第二道保险留存。
+fn ledger_command_for(cmd: Option<ActiveCommand>) -> Option<HistoryCommand> {
+    match cmd {
+        Some(ActiveCommand::Clean) => Some(HistoryCommand::Clean),
+        Some(ActiveCommand::Purge) => Some(HistoryCommand::Purge),
+        Some(ActiveCommand::Uninstall | ActiveCommand::Analyze) | None => None,
+    }
+}
+
+/// 旁路写清理账本（`record_run_at` 的调用点）。
+///
+/// 落点作参数是为了**可测**——照 `gui/src/commands/orphans.rs:88` 的先例，生产代码传
+/// `history::default_path()`，测试传 tempdir，从而让测试跑的是真实写入路径而非包装层，
+/// 也不污染开发者自己的账本。
+///
+/// 旁路观测语义由 `record_run_at` 保证：无成功项不写（R7）、写失败只 warn 返回 `None`
+/// 且绝不 panic（R6）。返回值本轮无人消费，但不吞掉——日后 Done 屏要显示 run-id 或
+/// 一键撤销时，接的就是它。
+fn write_ledger(
+    command: HistoryCommand,
+    items: &[&ScanItem],
+    report: &CleanReport,
+    ledger_path: &Path,
+) -> Option<String> {
+    history::record_run_at(command, items, report, ledger_path)
 }
 
 /// 对 Analyze 待删路径重新取核心层证据。批量入口只解析一次内置规则，且未知路径统一为 Risky。
@@ -172,7 +216,7 @@ pub(crate) fn confirm_accept(
     }
 }
 
-fn spawn_trash_thread(items: Vec<ScanItem>, events: &EventHandler) {
+fn spawn_trash_thread(items: Vec<ScanItem>, ledger: Option<HistoryCommand>, events: &EventHandler) {
     let tx = events.progress_sender();
     let cancel = Arc::new(AtomicBool::new(false));
     thread::spawn(move || {
@@ -187,7 +231,26 @@ fn spawn_trash_thread(items: Vec<ScanItem>, events: &EventHandler) {
             Engine::clean(&refs, DeleteMode::Trash, &reporter)
         }));
         match result {
-            Ok(Ok(_report)) => {}
+            Ok(Ok(report)) => {
+                // 旁路写账本：这个 report 是 `trashed_to`/`trashed_ino` 的唯一来源，也就是
+                // 账本 `restorable` 映射的唯一来源——原先在此把它丢弃，TUI 的清理因此在
+                // `maccleaner history` 里一条都看不到、也永远撤销不了。
+                //
+                // 两条时序事实决定了这里能做什么、不能做什么：`CleaningDone` 由
+                // `Cleaner::execute` 在 `Engine::clean` **内部**就已发出，故此刻主线程可能
+                // 已转到 Done、甚至已剪完树。
+                // ① 因此写账本不可能干扰 `CleaningDone.deleted_paths` 那条剪树数据流——
+                //    它只读线程内 owned 的 report 与 items，不碰 App、不发事件。
+                // ② 因此写失败**绝不能**发 `ProgressEvent::Error`：清理本身已经成功并已如实
+                //    上报，此时再报错就是把旁路观测的失败呈现成清理失败（违反 R6）。
+                //    `record_run_at` 自身即 warn-only 返回 `None`，符合要求。
+                //
+                // 不额外加第二层 catch_unwind：`record` 返回 `Result` 不 panic，
+                // `now_unix_secs`/`gen_run_id` 均用 `map_or` 无 unwrap。
+                if let Some(command) = ledger {
+                    let _ = write_ledger(command, &refs, &report, &history::default_path());
+                }
+            }
             Ok(Err(e)) => {
                 reporter.on_event(ProgressEvent::Error(e.to_string()));
             }
@@ -203,11 +266,12 @@ fn start_cleaning(app: &mut App, items: Vec<ScanItem>, events: &EventHandler) {
     if items.is_empty() {
         return;
     }
+    let ledger = ledger_command_for(app.active_command);
     app.marked.clear();
     app.state = AppState::Cleaning {
         progress_text: "准备清理...".into(),
     };
-    spawn_trash_thread(items, events);
+    spawn_trash_thread(items, ledger, events);
 }
 
 /// 启动清理（磁盘分析器发起）：先把当前树与导航暂存到 `analyzer_return`（含待删路径），
@@ -250,8 +314,13 @@ pub(crate) fn start_cleaning_from_analyzer(
             from_live,
         });
     }
+    // 走同一个映射而非在此写死字面 `None`：写死会让这条路径绕开 R5 的"一处表达"，
+    // 也会让映射测试与真实调用点脱钩（改映射不影响这里，即护栏没接上）。
+    // 事实核实：`transition_to_sorting` 已在 finalize 时把 `active_command` 清成 `None`，
+    // 故这里实际传入的是 `None`——它与 `Some(Analyze)` 都映射到"不记录"，结论一致。
+    let ledger = ledger_command_for(app.active_command);
     app.marked.clear();
-    spawn_trash_thread(scan_items, events);
+    spawn_trash_thread(scan_items, ledger, events);
 }
 
 #[cfg(test)]
@@ -426,5 +495,213 @@ mod tests {
 
         assert!(app.confirm_has_risky(), "直接调用 confirm_accept 也不能绕过 token");
         assert!(matches!(app.state, AppState::Menu), "未授权时不得进入 Cleaning");
+    }
+
+    // ---- U2：账本写入 ----
+
+    fn ledger_item(path: &str, size: u64, category: &str) -> ScanItem {
+        ScanItem::new(PathBuf::from(path), size, SafetyLevel::Safe, category.into())
+    }
+
+    /// 构造一条成功项（带成对的落点 + inode，即可确定性撤销的形态）。
+    fn cleaned_ok(item: &ScanItem, trashed: &str, ino: u64) -> mc_core::models::CleanedItem {
+        mc_core::models::CleanedItem {
+            path: item.path.clone(),
+            size: item.size,
+            success: true,
+            error: None,
+            trashed_to: Some(PathBuf::from(trashed)),
+            trashed_ino: Some(ino),
+        }
+    }
+
+    /// R5 的防漂移锚点：直接压**真实调用点用的那个映射函数**。
+    ///
+    /// 两条调用点（`start_cleaning` / `start_cleaning_from_analyzer`）都走它，故改这个映射
+    /// 必然改变真实行为——不会出现"改了调用点测试依旧绿"（`orphans.rs:165` 记录的教训）。
+    #[test]
+    fn ledger_command_mapping_is_exhaustive_and_honest() {
+        assert_eq!(
+            ledger_command_for(Some(ActiveCommand::Clean)),
+            Some(HistoryCommand::Clean)
+        );
+        assert_eq!(
+            ledger_command_for(Some(ActiveCommand::Purge)),
+            Some(HistoryCommand::Purge)
+        );
+        assert_eq!(
+            ledger_command_for(Some(ActiveCommand::Uninstall)),
+            None,
+            "三面的 uninstall 今天都不写账本，单给 TUI 补会造出按界面划分的新不对等（KTD1）"
+        );
+        assert_eq!(
+            ledger_command_for(Some(ActiveCommand::Analyze)),
+            None,
+            "分析器删除本轮不记录：它没有诚实的既有变体可用（KTD1）"
+        );
+        assert_eq!(
+            ledger_command_for(None),
+            None,
+            "分析器删除实际以 None 抵达（transition_to_sorting 已清空 active_command）"
+        );
+    }
+
+    /// R1/R3/R4：clean 写入的条目类型为 clean、分类名真实、可撤销映射非空。
+    #[test]
+    fn clean_delete_writes_ledger_entry_with_real_categories() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("history.jsonl");
+
+        let cache = ledger_item("/Users/x/Library/Caches/foo", 100, "系统缓存");
+        let browser = ledger_item("/Users/x/Library/Caches/bar", 250, "浏览器缓存");
+        let mut report = CleanReport::default();
+        report.add(cleaned_ok(&cache, "/T/foo", 11));
+        report.add(cleaned_ok(&browser, "/T/bar", 22));
+
+        let command = ledger_command_for(Some(ActiveCommand::Clean)).expect("clean 应写账本");
+        let run_id = write_ledger(command, &[&cache, &browser], &report, &ledger);
+        assert!(run_id.is_some(), "有成功项应写账本并回传 run_id");
+
+        let loaded = history::load(&ledger);
+        assert_eq!(loaded.len(), 1);
+        let entry = &loaded[0];
+        assert_eq!(entry.command.label(), "clean", "CLI 类型列应显示 clean");
+        assert_eq!(entry.freed, 350);
+        assert_eq!(entry.count, 2);
+
+        // 分类聚合取自扫描时的真实规则分类。
+        let names: Vec<&str> = entry.categories.iter().map(|c| c.name.as_str()).collect();
+        assert!(names.contains(&"系统缓存"), "分类名应为真实规则分类，实际: {names:?}");
+        assert!(names.contains(&"浏览器缓存"));
+        let cache_stat = entry
+            .categories
+            .iter()
+            .find(|c| c.name == "系统缓存")
+            .unwrap();
+        assert_eq!(cache_stat.size, 100);
+        assert_eq!(cache_stat.count, 1);
+
+        // R4：可撤销映射非空——这是"TUI 清理可被 undo"的直接证据。
+        assert_eq!(
+            entry.restorable.len(),
+            2,
+            "两个成功项都带成对落点+inode，应各产出一条可恢复映射"
+        );
+    }
+
+    /// R3 的**负向**断言：只断言"含某分类名"挡不住空名分类与它同时存在。
+    ///
+    /// 空名分类恰是本轮要消灭的那个具体缺陷（假 `ScanItem` 的空 category 会被
+    /// `from_report` 原样聚合成一条 `name: ""` 的 `CategoryStat`，不是被丢弃）。
+    #[test]
+    fn ledger_entry_contains_no_empty_named_category() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("history.jsonl");
+
+        let real = ledger_item("/Users/x/Library/Caches/foo", 100, "系统缓存");
+        let mut report = CleanReport::default();
+        report.add(cleaned_ok(&real, "/T/foo", 11));
+
+        write_ledger(HistoryCommand::Clean, &[&real], &report, &ledger);
+
+        let loaded = history::load(&ledger);
+        assert!(
+            loaded[0].categories.iter().all(|c| !c.name.is_empty()),
+            "账本不得含空名分类，实际: {:?}",
+            loaded[0].categories
+        );
+    }
+
+    /// R2：purge 写入的类型必须是 purge，不能被硬写成 clean。
+    #[test]
+    fn purge_delete_writes_purge_typed_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("history.jsonl");
+
+        let target = ledger_item("/Users/x/code/target", 900, "Rust");
+        let mut report = CleanReport::default();
+        report.add(cleaned_ok(&target, "/T/target", 33));
+
+        let command = ledger_command_for(Some(ActiveCommand::Purge)).expect("purge 应写账本");
+        write_ledger(command, &[&target], &report, &ledger);
+
+        let loaded = history::load(&ledger);
+        assert_eq!(loaded[0].command, HistoryCommand::Purge);
+        assert_eq!(loaded[0].command.label(), "purge");
+    }
+
+    /// 落点与 inode 缺一即不产生可恢复映射（照 `history.rs:131` 的成对要求）——
+    /// 避免写出"撤销时才发现无效"的条目。
+    #[test]
+    fn missing_trash_destination_yields_no_restorable_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("history.jsonl");
+
+        let item = ledger_item("/Users/x/Library/Caches/foo", 100, "系统缓存");
+        let mut report = CleanReport::default();
+        report.add(mc_core::models::CleanedItem {
+            path: item.path.clone(),
+            size: item.size,
+            success: true,
+            error: None,
+            trashed_to: Some(PathBuf::from("/T/foo")),
+            trashed_ino: None, // 缺 inode
+        });
+
+        write_ledger(HistoryCommand::Clean, &[&item], &report, &ledger);
+
+        let loaded = history::load(&ledger);
+        assert_eq!(loaded[0].count, 1, "删除本身仍算成功");
+        assert!(
+            loaded[0].restorable.is_empty(),
+            "落点与 inode 必须成对，缺一即不得产出可恢复映射"
+        );
+    }
+
+    /// R7：无成功项不写账本——文件根本不该被创建。
+    #[test]
+    fn no_successful_item_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("history.jsonl");
+
+        let item = ledger_item("/Users/x/Library/Caches/foo", 100, "系统缓存");
+        let mut report = CleanReport::default();
+        report.add(mc_core::models::CleanedItem {
+            path: item.path.clone(),
+            size: item.size,
+            success: false,
+            error: Some("权限不足".into()),
+            trashed_to: None,
+            trashed_ino: None,
+        });
+
+        let run_id = write_ledger(HistoryCommand::Clean, &[&item], &report, &ledger);
+
+        assert!(run_id.is_none(), "无成功项不应回传 run_id");
+        assert!(!ledger.exists(), "无成功项时账本文件不该被创建");
+    }
+
+    /// R6：账本落点不可写时，写入函数只是返回 `None`——不 panic、不返回 Err、不发事件。
+    ///
+    /// 落点指向一个**已存在的普通文件**下的子路径，使 `create_dir_all` 必然失败。
+    #[test]
+    fn unwritable_ledger_degrades_silently() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, "x").unwrap();
+        // 父路径是个文件，create_dir_all 无法建出目录。
+        let ledger = blocker.join("history.jsonl");
+
+        let item = ledger_item("/Users/x/Library/Caches/foo", 100, "系统缓存");
+        let mut report = CleanReport::default();
+        report.add(cleaned_ok(&item, "/T/foo", 11));
+
+        let run_id = write_ledger(HistoryCommand::Clean, &[&item], &report, &ledger);
+
+        assert!(
+            run_id.is_none(),
+            "写失败应优雅降级为 None（清理本身已成功，不得呈现为清理失败）"
+        );
+        assert!(!ledger.exists());
     }
 }
