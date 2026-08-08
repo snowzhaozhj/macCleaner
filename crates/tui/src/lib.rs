@@ -114,7 +114,7 @@ fn finish_sorting(app: &mut App, sorted_tree: DirNode, events: &EventHandler) {
             // 进入），而上面刚把导航重置为根——完成文案要据此披露已回到根层（R17/U4）。
             delete::start_cleaning_from_analyzer(
                 app,
-                pending.items,
+                &pending.items,
                 &pending.confirmed_risky_paths,
                 events,
                 true,
