@@ -129,24 +129,40 @@ test("AE6/R2 空账本呈现空状态，不呈现为错误", async ({ page }) =>
   await expect(page.locator(".row")).toHaveCount(0);
 });
 
-test("AE13/R2 空状态与列表头声明覆盖范围，不作会被 TUI 用户证伪的承诺", async ({ page }) => {
+test("AE13/R2 空状态与列表头声明覆盖范围，不作会被卸载/分析器删除证伪的承诺", async ({ page }) => {
   await installTauriMock(
     page,
     historyHandlers({ list_history: { result: historyListing([]) } }),
   );
   await gotoHistory(page);
 
-  // 该出现的：明确说清范围（命令行 + 桌面端；TUI 不写账本）。
+  // 该出现的：覆盖范围按**命令类型**划分（clean/purge + GUI 孤儿清理记；卸载与分析器删除不记）。
   const scope = page.locator(".scope");
-  await expect(scope).toContainText("命令行");
-  await expect(scope).toContainText("终端界面");
+  await expect(scope).toContainText("clean");
+  await expect(scope).toContainText("purge");
+  // 孤儿残留必须在**包含**侧：list_from_ledger 不按 command 过滤，跑一次 GUI 孤儿清理这里就会
+  // 出现 orphans 行——漏掉它等于让列表自己证伪列表头。
+  await expect(scope).toContainText("孤儿残留");
+  await expect(scope).toContainText("卸载残留");
+  await expect(scope).toContainText("分析器");
   await expect(scope).toContainText("不写入账本");
 
-  // **不该出现的反义表述**：一句笼统的「所有清理都会记录」会被以 TUI 为主的用户证伪。
-  // 只断言含「命令行」挡不住这种反转，故同时压不该出现的话。
+  // 空状态是第二个说谎点，必须自带断言：它同样要给出覆盖矩阵，而非只说「都会记录」。
+  const empty = page.locator(".empty");
+  await expect(empty).toContainText("不写入账本");
+  await expect(empty).toContainText("卸载残留");
+  await expect(empty).toContainText("孤儿残留");
+
+  // **不该出现的反义表述**。三类反转各压一条：
+  // ① 笼统承诺——会被任何用过卸载/分析器删除的用户证伪。
+  // ② 按**界面**划分——本轮之后 TUI 的 clean/purge 已写账本，说「终端界面的删除不写入账本」
+  //    是反过来的谎。只断言「含某词」挡不住这种反转：旧断言查 `.scope` 含「终端界面」，
+  //    而新文案把它列在**包含**侧，那条断言会照旧通过而语义已彻底反转。
   const body = page.locator(".shell-route");
   await expect(body).not.toContainText("所有清理");
   await expect(body).not.toContainText("每次清理都会");
+  await expect(body).not.toContainText("终端界面（TUI）里的删除不写入账本");
+  await expect(body).not.toContainText("只记录命令行与桌面端");
 });
 
 test("AE7/R4 账本有坏行时如实告知跳过几行，其余记录正常显示", async ({ page }) => {

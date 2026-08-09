@@ -4,6 +4,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::thread;
 
 /// TUI 应用状态机
 #[derive(Debug)]
@@ -95,6 +96,14 @@ pub struct App {
     pub purge_path: PathBuf,
     // 扫描取消标志
     pub cancel_flag: Arc<AtomicBool>,
+    /// 后台删除线程句柄，退出前 join 用。
+    ///
+    /// 存在的理由是一条真实的丢账本窗口（跨模型对抗性评审发现）：`CleaningDone` 由
+    /// `Cleaner::execute` 在 `Engine::clean` **内部**发出，故界面转到 Done 时删除线程尚未执行
+    /// 写账本那一句。此时用户按 Ctrl+C，主循环直接 break、进程随之终止，那次清理就永远
+    /// 没有账本行——文件已在废纸篓里，却撤销不了，正是本轮要消灭的那种不可反悔。
+    /// 故退出路径 join 它一次，给写账本留出完成的机会。
+    pub delete_thread: Option<thread::JoinHandle<()>>,
     // 全局 spinner tick（随 throttle 节奏递增，替代各页 SystemTime 计算）
     pub tick: u64,
     /// 是否显示帮助覆盖层
@@ -153,6 +162,7 @@ impl App {
             expanded: Vec::new(),
             purge_path: dirs::home_dir().unwrap_or_else(|| PathBuf::from("/")),
             cancel_flag: Arc::new(AtomicBool::new(false)),
+            delete_thread: None,
             tick: 0,
             show_help: false,
             filter_active: false,

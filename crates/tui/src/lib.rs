@@ -114,7 +114,7 @@ fn finish_sorting(app: &mut App, sorted_tree: DirNode, events: &EventHandler) {
             // 进入），而上面刚把导航重置为根——完成文案要据此披露已回到根层（R17/U4）。
             delete::start_cleaning_from_analyzer(
                 app,
-                pending.items,
+                &pending.items,
                 &pending.confirmed_risky_paths,
                 events,
                 true,
@@ -289,6 +289,19 @@ fn run_app(
         if app.should_quit {
             break;
         }
+    }
+
+    // 退出前等一次后台删除线程（跨模型对抗性评审发现的丢账本窗口）。
+    //
+    // `CleaningDone` 由 `Cleaner::execute` 在 `Engine::clean` **内部**发出，故界面转到 Done 时
+    // 线程可能还没走到写账本那一句。此刻用户按 Ctrl+C，上面的 break 让 run_app 返回、进程终止，
+    // 那次清理就永远没有账本行——文件已在废纸篓里却撤销不了，正是本轮要消灭的不可反悔。
+    //
+    // 只 join、不加超时：删除本身已经结束（`CleaningDone` 已发出才可能走到这里），剩下的只有
+    // 一次 JSONL 追加，毫秒级。join 的 Err 只在线程 panic 时出现，而 panic 已被线程内的
+    // `catch_unwind` 兜住并回发 Error 事件，故此处忽略返回值即可，不重复上报。
+    if let Some(handle) = app.delete_thread.take() {
+        let _ = handle.join();
     }
 
     Ok(())
