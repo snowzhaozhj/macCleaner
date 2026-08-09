@@ -136,10 +136,13 @@ test("AE13/R2 空状态与列表头声明覆盖范围，不作会被卸载/分�
   );
   await gotoHistory(page);
 
-  // 该出现的：覆盖范围按**命令类型**划分（clean/purge 记；卸载与分析器删除不记）。
+  // 该出现的：覆盖范围按**命令类型**划分（clean/purge + GUI 孤儿清理记；卸载与分析器删除不记）。
   const scope = page.locator(".scope");
   await expect(scope).toContainText("clean");
   await expect(scope).toContainText("purge");
+  // 孤儿残留必须在**包含**侧：list_from_ledger 不按 command 过滤，跑一次 GUI 孤儿清理这里就会
+  // 出现 orphans 行——漏掉它等于让列表自己证伪列表头。
+  await expect(scope).toContainText("孤儿残留");
   await expect(scope).toContainText("卸载残留");
   await expect(scope).toContainText("分析器");
   await expect(scope).toContainText("不写入账本");
@@ -148,6 +151,7 @@ test("AE13/R2 空状态与列表头声明覆盖范围，不作会被卸载/分�
   const empty = page.locator(".empty");
   await expect(empty).toContainText("不写入账本");
   await expect(empty).toContainText("卸载残留");
+  await expect(empty).toContainText("孤儿残留");
 
   // **不该出现的反义表述**。三类反转各压一条：
   // ① 笼统承诺——会被任何用过卸载/分析器删除的用户证伪。

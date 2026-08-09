@@ -22,7 +22,6 @@ use crate::reporter::TuiReporter;
 use mc_core::IncrementalTreeBuilder;
 use crate::progress::transition_to_sorting;
 
-/// 后台删除线程：把 (路径, 大小) 清单移入废纸篓，完成后 send `CleaningDone`。
 /// 含 Risky 项时需输入的确认 token（type-to-confirm，D4）。确认框提示文案复用此常量避免漂移。
 pub const CONFIRM_TOKEN: &str = "delete";
 
@@ -58,9 +57,8 @@ fn scan_items_from_confirm(list: &[ConfirmItem]) -> Vec<ScanItem> {
 ///
 /// **`None` 入参同样返回 `None`**，且这是真实会走到的分支而非防御性摆设：
 /// `progress::transition_to_sorting` 在 finalize 时把 `active_command` 清成 `None`，而两条
-/// 分析器删除路径都发生在它之后——即分析器删除实际是以 `None` 抵达这里的（计划正文说它
-/// 以 `Some(Analyze)` 抵达，与代码不符，此处按代码事实处理）。两者都映射到"不记录"，
-/// 故结论不变；`Analyze` 分支则作为 fail-closed 的第二道保险留存。
+/// 分析器删除路径都发生在它之后——即分析器删除实际是以 `None` 抵达这里的。两者都映射到
+/// "不记录"，故结论一致；`Analyze` 分支则作为 fail-closed 的第二道保险留存。
 fn ledger_command_for(cmd: Option<ActiveCommand>) -> Option<HistoryCommand> {
     match cmd {
         Some(ActiveCommand::Clean) => Some(HistoryCommand::Clean),
@@ -69,21 +67,23 @@ fn ledger_command_for(cmd: Option<ActiveCommand>) -> Option<HistoryCommand> {
     }
 }
 
-/// 旁路写清理账本（`record_run_at` 的调用点）。
+/// 按 `ledger` 的决定旁路写账本；`None` 即**显式不记录**，直接返回不碰账本。
 ///
-/// 落点作参数是为了**可测**——照 `gui/src/commands/orphans.rs:88` 的先例，生产代码传
-/// `history::default_path()`，测试传 tempdir，从而让测试跑的是真实写入路径而非包装层，
-/// 也不污染开发者自己的账本。
+/// 把 `Option` 的判定与写入收在一处，而不是让 `if let Some(..)` 留在删除线程体内：线程体
+/// 无法直接测，判定留在那里就意味着"不记录"这条分支只能靠推理相信。收进来之后，
+/// 生产路径与测试走的是**同一个**函数——把 command 硬写成字面值、或忽略 `ledger` 一律写入，
+/// 两种回退都有判据会红。
 ///
-/// 旁路观测语义由 `record_run_at` 保证：无成功项不写（R7）、写失败只 warn 返回 `None`
-/// 且绝不 panic（R6）。返回值本轮无人消费，但不吞掉——日后 Done 屏要显示 run-id 或
-/// 一键撤销时，接的就是它。
-fn write_ledger(
-    command: HistoryCommand,
+/// 落点作参数与 `gui/src/commands/orphans.rs:88` 同形：生产传 `history::default_path()`，
+/// 测试传 tempdir，故测试跑的是真实写入路径且不污染开发者账本。旁路观测语义由
+/// `record_run_at` 保证——无成功项不写（R7）、写失败只 warn 返回 `None` 且绝不 panic（R6）。
+fn write_ledger_if_requested(
+    ledger: Option<HistoryCommand>,
     items: &[&ScanItem],
     report: &CleanReport,
     ledger_path: &Path,
 ) -> Option<String> {
+    let command = ledger?;
     history::record_run_at(command, items, report, ledger_path)
 }
 
@@ -138,7 +138,10 @@ fn enforce_analyzer_confirmation(
     Some(refreshed)
 }
 
-/// 执行已确认的删除：把确认项映射回 (path, size) 交给删除线程（KTD8：线程签名不变）。
+/// 执行已确认的删除：把确认项交给删除线程。
+///
+/// 两条路径在此分叉：Results/Scanning 送**带真实元数据**的 `ScanItem`（分类是账本聚合的
+/// 唯一来源），三条分析器路径送拍平的 `(路径, 大小)`——那是复核输入与剪树数据源的形状。
 pub(crate) fn confirm_accept(
     app: &mut App,
     events: &EventHandler,
@@ -163,6 +166,29 @@ pub(crate) fn confirm_accept(
         } else {
             HashSet::new()
         };
+        // Results/Scanning 删除走 `scan_items_from_confirm(&list)`，只有三条分析器分支消费
+        // 这份拍平的 (路径, 大小)：它是 `analyzer_delete_authorized` 的复核输入，也是
+        // `PendingAnalyzerDelete` 与 `AnalyzerReturn.deleted`（剪树数据源）的形状。故按需构造，
+        // 不在 Results 路径上白算一遍——那条路径根本不读它。
+        let is_analyzer_delete = matches!(
+            app.state,
+            AppState::Analyzing { .. } | AppState::AnalyzingLive { .. } | AppState::Sorting
+        );
+        if !is_analyzer_delete {
+            // Scanning 态删除：先收尾扫描——置 cancel_flag 停剩余规则，避免边删边扫的
+            // Found 事件混入 Cleaning 态（KTD1）。残留 Found 由 handle_progress 的
+            // 非 Scanning 守卫忽略，无需额外排空。
+            if matches!(app.state, AppState::Scanning { .. }) {
+                app.cancel_flag.store(true, Ordering::Relaxed);
+            }
+            // 暂存完整待删清单，供 Done 屏计算成功/失败明细与分类小结（KTD6）。
+            // 送进删除线程的项必须在 `list` 被 move 进 clean_request 之前构造：它携带
+            // 真实 category（账本分类聚合的唯一来源，R3）。
+            let scan_items = scan_items_from_confirm(&list);
+            app.clean_request = list;
+            start_cleaning(app, scan_items, events);
+            return;
+        }
         let items: Vec<(PathBuf, u64)> = list.iter().map(|i| (i.path.clone(), i.size)).collect();
         // live/Sorting 在后台 finalize 前先复核一次；稳定 Analyzing 没有异步边界，
         // 由 start_cleaning_from_analyzer 在真正启动删除线程前做唯一一次最终复核。
@@ -175,7 +201,7 @@ pub(crate) fn confirm_accept(
         {
             return;
         }
-        // 分析器发起的删除：删后原地留在树内（暂存树剪枝恢复）；其余（Results）：删后走 Done → 菜单。
+        // 分析器发起的删除：删后原地留在树内（暂存树剪枝恢复），不像 Results 那样走 Done → 菜单。
         if matches!(app.state, AppState::Analyzing { .. }) {
             app.clean_request = Vec::new();
             // 稳定 Analyzing 态删除：删后原地恢复导航，故 from_live = false（不追加回根层说明）。
@@ -189,7 +215,7 @@ pub(crate) fn confirm_accept(
                 confirmed_risky_paths,
             });
             transition_to_sorting(app, analyze_rx, tree_builder, sort_rx);
-        } else if matches!(app.state, AppState::Sorting) {
+        } else {
             // 竞态：确认框展示期间扫描自然完成已进入 Sorting（finalize 进行中）。此确认必来自
             // live 态（Sorting 仅由 AnalyzingLive 进入，且 live 删除的 transition 已消费过
             // confirm_delete），故仍属 live 删除——暂存待删让 SortDone 统一在稳定树上执行，
@@ -199,24 +225,16 @@ pub(crate) fn confirm_accept(
                 items,
                 confirmed_risky_paths,
             });
-        } else {
-            // Scanning 态删除：先收尾扫描——置 cancel_flag 停剩余规则，避免边删边扫的
-            // Found 事件混入 Cleaning 态（KTD1）。残留 Found 由 handle_progress 的
-            // 非 Scanning 守卫忽略，无需额外排空。
-            if matches!(app.state, AppState::Scanning { .. }) {
-                app.cancel_flag.store(true, Ordering::Relaxed);
-            }
-            // 暂存完整待删清单，供 Done 屏计算成功/失败明细与分类小结（KTD6）。
-            // 送进删除线程的项必须在 `list` 被 move 进 clean_request 之前构造：它携带
-            // 真实 category（账本分类聚合的唯一来源，R3）。
-            let scan_items = scan_items_from_confirm(&list);
-            app.clean_request = list;
-            start_cleaning(app, scan_items, events);
         }
     }
 }
 
-fn spawn_trash_thread(items: Vec<ScanItem>, ledger: Option<HistoryCommand>, events: &EventHandler) {
+/// 启动后台删除线程，返回句柄供退出路径 join（见 `App::delete_thread`）。
+fn spawn_trash_thread(
+    items: Vec<ScanItem>,
+    ledger: Option<HistoryCommand>,
+    events: &EventHandler,
+) -> thread::JoinHandle<()> {
     let tx = events.progress_sender();
     let cancel = Arc::new(AtomicBool::new(false));
     thread::spawn(move || {
@@ -247,9 +265,15 @@ fn spawn_trash_thread(items: Vec<ScanItem>, ledger: Option<HistoryCommand>, even
                 //
                 // 不额外加第二层 catch_unwind：`record` 返回 `Result` 不 panic，
                 // `now_unix_secs`/`gen_run_id` 均用 `map_or` 无 unwrap。
-                if let Some(command) = ledger {
-                    let _ = write_ledger(command, &refs, &report, &history::default_path());
-                }
+                //
+                // `ledger` 原样交给写入函数（含 `None` 的"不记录"决定），使这一句与测试
+                // 走同一个判定；返回的 run_id 本轮无人消费，日后 Done 屏要显示它时接的就是这里。
+                let _ = write_ledger_if_requested(
+                    ledger,
+                    &refs,
+                    &report,
+                    &history::default_path(),
+                );
             }
             Ok(Err(e)) => {
                 reporter.on_event(ProgressEvent::Error(e.to_string()));
@@ -258,7 +282,7 @@ fn spawn_trash_thread(items: Vec<ScanItem>, ledger: Option<HistoryCommand>, even
                 reporter.on_event(ProgressEvent::Error("删除线程内部错误（panic）".into()));
             }
         }
-    });
+    })
 }
 
 /// 启动清理（Results 页发起）：转入 Cleaning，完成后走 Done → 菜单。
@@ -271,7 +295,7 @@ fn start_cleaning(app: &mut App, items: Vec<ScanItem>, events: &EventHandler) {
     app.state = AppState::Cleaning {
         progress_text: "准备清理...".into(),
     };
-    spawn_trash_thread(items, ledger, events);
+    app.delete_thread = Some(spawn_trash_thread(items, ledger, events));
 }
 
 /// 启动清理（磁盘分析器发起）：先把当前树与导航暂存到 `analyzer_return`（含待删路径），
@@ -316,16 +340,15 @@ pub(crate) fn start_cleaning_from_analyzer(
     }
     // 走同一个映射而非在此写死字面 `None`：写死会让这条路径绕开 R5 的"一处表达"，
     // 也会让映射测试与真实调用点脱钩（改映射不影响这里，即护栏没接上）。
-    // 事实核实：`transition_to_sorting` 已在 finalize 时把 `active_command` 清成 `None`，
-    // 故这里实际传入的是 `None`——它与 `Some(Analyze)` 都映射到"不记录"，结论一致。
     let ledger = ledger_command_for(app.active_command);
     app.marked.clear();
-    spawn_trash_thread(scan_items, ledger, events);
+    app.delete_thread = Some(spawn_trash_thread(scan_items, ledger, events));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mc_core::models::CleanReport;
 
     fn confirm_item(safety: SafetyLevel) -> ConfirmItem {
         ConfirmItem {
@@ -558,8 +581,10 @@ mod tests {
         report.add(cleaned_ok(&cache, "/T/foo", 11));
         report.add(cleaned_ok(&browser, "/T/bar", 22));
 
-        let command = ledger_command_for(Some(ActiveCommand::Clean)).expect("clean 应写账本");
-        let run_id = write_ledger(command, &[&cache, &browser], &report, &ledger);
+        // 逐字复刻生产路径：命令类型来自 `ledger_command_for`（不手写 `Some(Clean)`），
+        // 写入走 `write_ledger_if_requested`。任一处被改回硬编码，这条都会红。
+        let ledger_cmd = ledger_command_for(Some(ActiveCommand::Clean));
+        let run_id = write_ledger_if_requested(ledger_cmd, &[&cache, &browser], &report, &ledger);
         assert!(run_id.is_some(), "有成功项应写账本并回传 run_id");
 
         let loaded = history::load(&ledger);
@@ -581,34 +606,20 @@ mod tests {
         assert_eq!(cache_stat.size, 100);
         assert_eq!(cache_stat.count, 1);
 
+        // R3 的**负向**断言：只断言"含某分类名"挡不住空名分类与它同时存在。空名分类恰是本轮
+        // 要消灭的那个具体缺陷（假 `ScanItem` 的空 category 会被 `from_report` 原样聚合成一条
+        // `name: ""` 的 `CategoryStat`，不是被丢弃）。放在这个双分类夹具上比单独起一个更强。
+        assert!(
+            entry.categories.iter().all(|c| !c.name.is_empty()),
+            "账本不得含空名分类，实际: {:?}",
+            entry.categories
+        );
+
         // R4：可撤销映射非空——这是"TUI 清理可被 undo"的直接证据。
         assert_eq!(
             entry.restorable.len(),
             2,
             "两个成功项都带成对落点+inode，应各产出一条可恢复映射"
-        );
-    }
-
-    /// R3 的**负向**断言：只断言"含某分类名"挡不住空名分类与它同时存在。
-    ///
-    /// 空名分类恰是本轮要消灭的那个具体缺陷（假 `ScanItem` 的空 category 会被
-    /// `from_report` 原样聚合成一条 `name: ""` 的 `CategoryStat`，不是被丢弃）。
-    #[test]
-    fn ledger_entry_contains_no_empty_named_category() {
-        let dir = tempfile::tempdir().unwrap();
-        let ledger = dir.path().join("history.jsonl");
-
-        let real = ledger_item("/Users/x/Library/Caches/foo", 100, "系统缓存");
-        let mut report = CleanReport::default();
-        report.add(cleaned_ok(&real, "/T/foo", 11));
-
-        write_ledger(HistoryCommand::Clean, &[&real], &report, &ledger);
-
-        let loaded = history::load(&ledger);
-        assert!(
-            loaded[0].categories.iter().all(|c| !c.name.is_empty()),
-            "账本不得含空名分类，实际: {:?}",
-            loaded[0].categories
         );
     }
 
@@ -622,64 +633,49 @@ mod tests {
         let mut report = CleanReport::default();
         report.add(cleaned_ok(&target, "/T/target", 33));
 
-        let command = ledger_command_for(Some(ActiveCommand::Purge)).expect("purge 应写账本");
-        write_ledger(command, &[&target], &report, &ledger);
+        let ledger_cmd = ledger_command_for(Some(ActiveCommand::Purge));
+        let _ = write_ledger_if_requested(ledger_cmd, &[&target], &report, &ledger);
 
         let loaded = history::load(&ledger);
         assert_eq!(loaded[0].command, HistoryCommand::Purge);
         assert_eq!(loaded[0].command.label(), "purge");
     }
 
-    /// 落点与 inode 缺一即不产生可恢复映射（照 `history.rs:131` 的成对要求）——
-    /// 避免写出"撤销时才发现无效"的条目。
+    /// R5 的行为侧判据：不记录的命令类型**真的一行都不写**。
+    ///
+    /// `ledger_command_mapping_is_exhaustive_and_honest` 压的是映射返回值，这条压的是
+    /// "拿着那个 `None` 去走写入路径会发生什么"——两者一起，把"映射说不记"与"于是确实没记"
+    /// 都钉住。否则只要有人把写入函数改成忽略 `ledger` 一律写入，前者照旧绿。
     #[test]
-    fn missing_trash_destination_yields_no_restorable_entry() {
-        let dir = tempfile::tempdir().unwrap();
-        let ledger = dir.path().join("history.jsonl");
-
-        let item = ledger_item("/Users/x/Library/Caches/foo", 100, "系统缓存");
+    fn non_recording_commands_write_nothing() {
+        let target = ledger_item("/Users/x/anything", 100, "系统缓存");
         let mut report = CleanReport::default();
-        report.add(mc_core::models::CleanedItem {
-            path: item.path.clone(),
-            size: item.size,
-            success: true,
-            error: None,
-            trashed_to: Some(PathBuf::from("/T/foo")),
-            trashed_ino: None, // 缺 inode
-        });
+        report.add(cleaned_ok(&target, "/T/anything", 44));
 
-        write_ledger(HistoryCommand::Clean, &[&item], &report, &ledger);
+        for cmd in [
+            Some(ActiveCommand::Uninstall),
+            Some(ActiveCommand::Analyze),
+            None,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let ledger = dir.path().join("history.jsonl");
+            let ledger_cmd = ledger_command_for(cmd);
 
-        let loaded = history::load(&ledger);
-        assert_eq!(loaded[0].count, 1, "删除本身仍算成功");
-        assert!(
-            loaded[0].restorable.is_empty(),
-            "落点与 inode 必须成对，缺一即不得产出可恢复映射"
-        );
+            let run_id = write_ledger_if_requested(ledger_cmd, &[&target], &report, &ledger);
+
+            assert!(run_id.is_none(), "{cmd:?} 不该写账本，故不该有 run_id");
+            assert!(
+                !ledger.exists(),
+                "{cmd:?} 不该写账本，账本文件不该被创建（即便本次删除有成功项）"
+            );
+        }
     }
 
-    /// R7：无成功项不写账本——文件根本不该被创建。
-    #[test]
-    fn no_successful_item_writes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let ledger = dir.path().join("history.jsonl");
-
-        let item = ledger_item("/Users/x/Library/Caches/foo", 100, "系统缓存");
-        let mut report = CleanReport::default();
-        report.add(mc_core::models::CleanedItem {
-            path: item.path.clone(),
-            size: item.size,
-            success: false,
-            error: Some("权限不足".into()),
-            trashed_to: None,
-            trashed_ino: None,
-        });
-
-        let run_id = write_ledger(HistoryCommand::Clean, &[&item], &report, &ledger);
-
-        assert!(run_id.is_none(), "无成功项不应回传 run_id");
-        assert!(!ledger.exists(), "无成功项时账本文件不该被创建");
-    }
+    // 「落点与 inode 缺一不产映射」与「无成功项不写」两条，`mc_core::history` 自己的用例已逐条
+    // 覆盖（`from_report_builds_restorable_only_from_successful_captured_items` 的 d 项、
+    // `record_run_at_writes_nothing_when_no_item_succeeded`）。TUI 侧只是把 command 与落点
+    // 交给它，在此照抄一遍等于替 core 重测它自己的不变量，故不重复（简化评审发现）。
+    // 下面这条相反：core 没有"落点不可写"的用例，是真新增覆盖。
 
     /// R6：账本落点不可写时，写入函数只是返回 `None`——不 panic、不返回 Err、不发事件。
     ///
@@ -696,7 +692,8 @@ mod tests {
         let mut report = CleanReport::default();
         report.add(cleaned_ok(&item, "/T/foo", 11));
 
-        let run_id = write_ledger(HistoryCommand::Clean, &[&item], &report, &ledger);
+        let ledger_cmd = ledger_command_for(Some(ActiveCommand::Clean));
+        let run_id = write_ledger_if_requested(ledger_cmd, &[&item], &report, &ledger);
 
         assert!(
             run_id.is_none(),
