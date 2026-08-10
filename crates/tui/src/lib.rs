@@ -138,9 +138,13 @@ fn finish_sorting(app: &mut App, sorted_tree: DirNode, events: &EventHandler) {
 fn handle_history_event_and_reload(app: &mut App, evt: history::HistoryEvent, events: &EventHandler) {
     history::handle_history_event(app, evt);
     // `pending_history_undo` 有值 + 已进入 HistoryLoading，即"撤销刚完成、等着重载"。
-    // 重载递增页面代次，故此刻仍在途的旧探测一并作废（KTD6 的跨 run 失效由此达成）。
+    //
+    // 重载域是**整份快照而不是当前行**（KTD6）：同一原址可被反复清理，放回一个 run 会占住
+    // 原址，使引用同一路径的其他行从"可放回"变成"原址占用"。走 `refresh_history` 即达成
+    // ——它递增页面代次（作废所有在途探测）并重建视图，而 `HistoryView::new` 天然清空
+    // `probes`，故"清缓存"是重建的结果而非额外一步。
     if app.pending_history_undo.is_some() && matches!(app.state, AppState::HistoryLoading) {
-        history::reload_after_undo(app, events.history_sender());
+        history::refresh_history(app, events.history_sender());
     }
 }
 
@@ -150,16 +154,44 @@ fn run_app(
     let mut app = App::new();
     let events = EventHandler::new();
 
-    // 事件循环单独一层，为的是让"等写文件系统的线程收尾"覆盖**所有**出口。
+    // 事件循环单独一层 + `catch_unwind`，为的是让"等写文件系统的线程收尾"覆盖**所有**出口：
+    // 正常 break、`?` 提前返回、以及主线程 panic。三者都能在恢复线程逐项 `fs::rename` 的中途
+    // 结束进程，留下"一部分放回、一部分还在废纸篓"的状态。
     //
-    // 曾经 join 内联在循环之后，于是只有正常 `break` 才会等：循环体里那十几处
-    // `terminal.draw(..)?` / `terminal.size()?` 一旦返回 `Err`（恢复大批文件时把 PTY 关掉、
-    // 终端断开、写 stdout 失败），`run_app` 就直接返回、`App` 被 drop、`JoinHandle` 随之
-    // **分离**，进程于是可能终止在 `fs::rename` 中途——正是 R16 要消灭的那个窗口，
-    // 只不过走的是错误出口而非用户主动退出（跨模型评审发现）。
-    let loop_result = run_event_loop(terminal, &mut app, &events);
-    join_filesystem_writers(&mut app);
-    loop_result
+    // 演进过程（两轮跨模型评审各抓一半）：
+    // ① 最初 join 内联在循环之后，只有正常 break 会等——循环体里十几处
+    //    `terminal.draw(..)?` / `terminal.size()?` 返回 `Err`（关掉 PTY、终端断开、写 stdout
+    //    失败）就直接返回、`App` 被 drop、`JoinHandle` 随之**分离**。拆出 `run_event_loop`
+    //    把 join 提到外面，覆盖了错误出口。
+    // ② 但 panic 仍会 unwind 越过它。`run()` 的 panic hook 只负责恢复终端，不管 join。
+    //    故这里 `catch_unwind` 接住、先 join、再 `resume_unwind` 把 panic 原样抛回去——
+    //    panic 该照常终止程序并被看见，只是不许在文件移动中途终止。
+    //
+    with_writer_join(&mut app, |app| run_event_loop(terminal, app, &events))
+}
+
+/// 跑 `body`，并保证结束前等写文件系统的后台线程收尾——**正常返回、`?` 错误、panic 三条都算**。
+///
+/// panic 那条路径单独说：`run()` 的 panic hook 只恢复终端，不管 join，而 unwind 会直接越过
+/// 调用点之后的语句。故这里 `catch_unwind` 接住、先 join、再 `resume_unwind` 把 panic 原样
+/// 抛回去——panic 该照常终止程序并被看见，只是不许在 `fs::rename` 中途终止。
+///
+/// `AssertUnwindSafe` 是必需的：`&mut App` / `&mut Terminal` 不满足 `UnwindSafe`。这里安全，
+/// 因为 panic 后只 join 线程随即 resume，不再读被 panic 打断的那些状态。
+///
+/// **抽成命名函数同样是为了可测**：内联在 `run_app` 里时，"去掉 `catch_unwind`" 这个变异
+/// 不会让任何测试变红（实测 208 条全绿）——护栏又一次落在需要真终端才能触达的地方。
+/// 现在由 `panicking_loop_still_joins_filesystem_writers` 直接施压。
+fn with_writer_join<F>(app: &mut App, body: F) -> Result<()>
+where
+    F: FnOnce(&mut App) -> Result<()>,
+{
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(app)));
+    join_filesystem_writers(app);
+    match result {
+        Ok(inner) => inner,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
 }
 
 fn run_event_loop(
@@ -345,17 +377,9 @@ fn run_event_loop(
         }
     }
 
-    // 退出前等一次后台删除线程（跨模型对抗性评审发现的丢账本窗口）。
-    //
-    // `CleaningDone` 由 `Cleaner::execute` 在 `Engine::clean` **内部**发出，故界面转到 Done 时
-    // 线程可能还没走到写账本那一句。此刻用户按 Ctrl+C，上面的 break 让 run_app 返回、进程终止，
-    // 那次清理就永远没有账本行——文件已在废纸篓里却撤销不了，正是本轮要消灭的不可反悔。
-    //
-    // 只 join、不加超时：删除本身已经结束（`CleaningDone` 已发出才可能走到这里），剩下的只有
-    // 一次 JSONL 追加，毫秒级。join 的 Err 只在线程 panic 时出现，而 panic 已被线程内的
-    // `catch_unwind` 兜住并回发 Error 事件，故此处忽略返回值即可，不重复上报。
-    join_filesystem_writers(app);
-
+    // 这里**不** join：收尾由 `run_app` 统一负责，它同时覆盖正常返回、`?` 错误出口与 panic
+    // 三条路径。在此再 join 一次是无害的（外层随后拿到 None 空转），但会造成两个真源——
+    // 读代码的人无法判断哪一处才是保证，改动时也容易只改一处。
     Ok(())
 }
 
@@ -801,7 +825,9 @@ pub(crate) fn resolve_nav_node<'a>(root: &'a DirNode, nav_path: &[usize]) -> &'a
 
 #[cfg(test)]
 mod tests {
-    use super::{finish_sorting, handle_key, join_filesystem_writers, CONFIRM_TOKEN};
+    use super::{
+        finish_sorting, handle_key, join_filesystem_writers, with_writer_join, CONFIRM_TOKEN,
+    };
     use crate::analyzer_ops::collect_marked;
     use crate::app::{App, AppState, ConfirmItem};
     use crate::event::EventHandler;
@@ -2449,6 +2475,63 @@ mod tests {
         join_filesystem_writers(&mut app);
         assert!(finished.load(Ordering::SeqCst), "退出路径必须等到删除线程写完账本");
         assert!(app.delete_thread.is_none());
+    }
+
+    #[test]
+    fn panicking_loop_still_joins_filesystem_writers() {
+        // 变异靶：去掉 `with_writer_join` 里的 `catch_unwind`，本条转红。
+        //
+        // panic 会 unwind 越过调用点之后的一切，而 run() 的 panic hook 只恢复终端、不管 join。
+        // 若不接住，主线程 panic 时进程可能终止在恢复线程逐项 rename 的中途——与 R16 要防的是
+        // 同一个窗口，只是走 panic 出口（第二轮跨模型评审发现）。
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = finished.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            flag.store(true, Ordering::SeqCst);
+        });
+
+        let mut app = App::new();
+        app.history_undo_thread = Some(handle);
+
+        // 静音 panic 输出：这条测试**故意**制造 panic，让它照常打印会污染测试日志。
+        let prior_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_writer_join(&mut app, |_| panic!("模拟主循环 panic"))
+        }));
+        std::panic::set_hook(prior_hook);
+
+        assert!(caught.is_err(), "panic 必须原样抛回，不得被吞掉");
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "panic 路径也必须先等恢复线程收尾——否则进程会在 fs::rename 中途终止"
+        );
+    }
+
+    #[test]
+    fn with_writer_join_waits_on_the_error_exit_too() {
+        // `?` 错误出口（关掉 PTY、写 stdout 失败）同样不得绕过收尾。
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = finished.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            flag.store(true, Ordering::SeqCst);
+        });
+
+        let mut app = App::new();
+        app.history_undo_thread = Some(handle);
+
+        let result = with_writer_join(&mut app, |_| Err(anyhow::anyhow!("终端写失败")));
+
+        assert!(result.is_err(), "错误必须原样返回");
+        assert!(finished.load(Ordering::SeqCst), "错误出口也必须先等恢复线程收尾");
     }
 
     #[test]

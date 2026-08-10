@@ -35,86 +35,106 @@ pub(crate) fn split_body(body: Rect) -> (Rect, Option<Rect>) {
     (chunks[0], Some(chunks[1]))
 }
 
-/// 加载中：单行提示 + spinner。按 q/Esc 可退出（只读任务的结果由代次丢弃）。
-pub fn draw_loading(f: &mut Frame, app: &App) {
+/// 按当前状态渲染底部键位提示。三个屏（加载/恢复中/浏览）共用，避免同一条
+/// `keymap::footer_line(&app.state, width)` 调用散落成三份而各自漂移。
+fn render_state_footer(f: &mut Frame, area: Rect, app: &App) {
+    chrome::render_footer(
+        f,
+        area,
+        &crate::keymap::footer_line(&app.state, area.width as usize),
+    );
+}
+
+/// 两个过渡屏（加载中 / 恢复中）的共用骨架：header + 单个边框盒 + footer。
+///
+/// 抽出来是因为二者除了文案与边框色之外逐字相同；分开写会让"加载屏改了布局、恢复屏没改"
+/// 成为可能，而它们本该是同一种屏的两个实例。差异全部收在参数里，读参数就能看出区别。
+fn draw_transient_screen(
+    f: &mut Frame,
+    app: &App,
+    header_title: &str,
+    header_note: &str,
+    body_title: &str,
+    body_lines: Vec<Line<'static>>,
+    border: ratatui::style::Color,
+) {
     let [header, body, footer] = chrome::three_row_layout(f.area());
     chrome::render_header(
         f,
         header,
-        " 清理历史 ",
-        &[Span::styled("读取账本…", Style::default().fg(theme::ink_muted()))],
+        header_title,
+        &[Span::styled(
+            header_note.to_string(),
+            Style::default().fg(theme::ink_muted()),
+        )],
         vec![],
     );
-    let para = Paragraph::new(Line::from(vec![
+    f.render_widget(
+        Paragraph::new(body_lines).block(
+            Block::default()
+                .title(body_title.to_string())
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(border)),
+        ),
+        body,
+    );
+    render_state_footer(f, footer, app);
+}
+
+/// spinner + 一行说明，两个过渡屏的首行同款。
+fn spinner_line(app: &App, text: &str, bold: bool) -> Line<'static> {
+    let mut style = Style::default().fg(theme::ink());
+    if bold {
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    Line::from(vec![
         Span::styled(
             format!("  {} ", chrome::spinner(app.tick)),
             Style::default().fg(theme::activity()),
         ),
-        Span::styled("正在读取清理账本…", Style::default().fg(theme::ink())),
-    ]))
-    .block(
-        Block::default()
-            .title(" 清理历史 ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(theme::accent())),
-    );
-    f.render_widget(para, body);
-    chrome::render_footer(
+        Span::styled(text.to_string(), style),
+    ])
+}
+
+/// 加载中：单行提示 + spinner。按 q/Esc 可退出（只读任务的结果由代次丢弃）。
+pub fn draw_loading(f: &mut Frame, app: &App) {
+    draw_transient_screen(
         f,
-        footer,
-        &crate::keymap::footer_line(&app.state, footer.width as usize),
+        app,
+        " 清理历史 ",
+        "读取账本…",
+        " 清理历史 ",
+        vec![spinner_line(app, "正在读取清理账本…", false)],
+        theme::accent(),
     );
 }
 
 /// 撤销进行中：明确告知正在移动文件、且退出会等待（R16 的渲染侧表达）。
 pub fn draw_undoing(f: &mut Frame, app: &App) {
-    let [header, body, footer] = chrome::three_row_layout(f.area());
     let run_id = match &app.state {
-        crate::app::AppState::Undoing { run_id } => run_id.as_str(),
-        _ => "",
+        crate::app::AppState::Undoing { run_id } => run_id.clone(),
+        _ => String::new(),
     };
-    chrome::render_header(
+    draw_transient_screen(
         f,
-        header,
+        app,
         " 清理历史 · 恢复中 ",
-        &[Span::styled("正在从废纸篓放回…", Style::default().fg(theme::ink_muted()))],
-        vec![],
-    );
-    let lines = vec![
-        Line::from(vec![
-            Span::styled(
-                format!("  {} ", chrome::spinner(app.tick)),
-                Style::default().fg(theme::activity()),
-            ),
-            Span::styled(
-                "正在把这次清理的项放回原址…",
-                Style::default().fg(theme::ink()).add_modifier(Modifier::BOLD),
-            ),
-        ]),
-        Line::from(""),
-        Line::from(Span::styled(
-            format!("  运行 ID: {run_id}"),
-            Style::default().fg(theme::ink_muted()),
-        )),
-        Line::from(""),
-        Line::from(Span::styled(
-            "  文件正在移动，此时退出会等待其完成，不会中途终止。",
-            Style::default().fg(theme::warning()),
-        )),
-    ];
-    f.render_widget(
-        Paragraph::new(lines).block(
-            Block::default()
-                .title(" 恢复中 ")
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(theme::warning())),
-        ),
-        body,
-    );
-    chrome::render_footer(
-        f,
-        footer,
-        &crate::keymap::footer_line(&app.state, footer.width as usize),
+        "正在从废纸篓放回…",
+        " 恢复中 ",
+        vec![
+            spinner_line(app, "正在把这次清理的项放回原址…", true),
+            Line::from(""),
+            Line::from(Span::styled(
+                format!("  运行 ID: {run_id}"),
+                Style::default().fg(theme::ink_muted()),
+            )),
+            Line::from(""),
+            Line::from(Span::styled(
+                "  文件正在移动，此时退出会等待其完成，不会中途终止。",
+                Style::default().fg(theme::warning()),
+            )),
+        ],
+        theme::warning(),
     );
 }
 
@@ -136,11 +156,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     if let Some(area) = detail_area {
         render_detail(f, area, view);
     }
-    chrome::render_footer(
-        f,
-        footer_area,
-        &crate::keymap::footer_line(&app.state, footer_area.width as usize),
-    );
+    render_state_footer(f, footer_area, app);
 }
 
 fn render_header(f: &mut Frame, area: Rect, view: &HistoryView) {

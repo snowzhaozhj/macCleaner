@@ -335,27 +335,21 @@ pub(crate) fn toggle_expand_at_cursor(app: &mut App, tx: &Sender<HistoryEvent>) 
         .and_then(|v| v.expanded.clone())
         .is_some_and(|open| open == run_id);
 
-    if already_open {
-        if let Some(view) = app.history.as_mut() {
-            view.expanded = None;
-            // 收起即**丢弃该行的探测结论**（连同在途那次的写回资格）。
-            //
-            // 三个后果都是想要的：
-            // ① 列表里那句「可放回 N 项」随之消失——它是展开那一刻的时点快照，留在折叠行上
-            //    会被读成当前承诺，而用户可能已经在 Finder 里清空了废纸篓（跨模型评审发现）；
-            // ② 再展开必然重探，于是详情区「此刻的恢复状态」这句话名副其实（R5）；
-            // ③ 槽位没了，收起前那次在途探测回来时 `probe_response_is_current` 直接判否，
-            //    不会冒充"这次展开"的结论。
-            view.probes.remove(&run_id);
-        }
-        return;
-    }
+    // 两条路径都先收起当前展开行（连同丢弃它的探测结论，见 `collapse_open_row` 的不变量）：
+    // 再按一次 Enter 是**显式**收起；展开另一行是**隐式**收起。后者曾被漏掉，于是
+    // 「展开 A 看到可放回 N 项 → 展开 B」会把 A 的旧结论一直挂在折叠的 A 行上。
     if let Some(view) = app.history.as_mut() {
-        view.expanded = Some(run_id.clone());
+        view.collapse_open_row();
+        if !already_open {
+            view.expanded = Some(run_id.clone());
+        }
+    }
+    if already_open {
+        return;
     }
     // 每次展开都探测（R5：「展开行时」调用 dry-run 探测）。
     //
-    // 收起已经清掉了槽位，故这里恒无在途可合并——`force` 的取值对展开路径没有分歧，
+    // 上面的收起已清掉全部槽位，故这里恒无在途可合并——`force` 的取值对展开路径没有分歧，
     // 传 `true` 只是把"展开就要一个新鲜结论"这个意图写明。KTD7 允许的在途合并仍然生效，
     // 但它服务的是撤销后重探那条路径（`probe_run` 自身的判据），不是展开。
     probe_run(app, tx, &run_id, true);
@@ -449,15 +443,6 @@ pub(crate) fn cursor_to_edge(app: &mut App, top: bool) {
         return;
     };
     view.cursor = if top { 0 } else { view.len().saturating_sub(1) };
-}
-
-/// 撤销完成后的整份重载（KTD6）：清空全部逐行缓存、重载账本，并把报告带进新视图。
-///
-/// **重载域是整个快照而不是当前行**：同一原址可被反复清理，放回一个 run 会占住原址，
-/// 使引用同一路径的其他行从"可放回"变成"原址占用"。只刷新当前行会让那些行继续显示
-/// 撤销前的结论。`HistoryView::new` 天然清空 `probes`，故"清缓存"是重建的结果而非额外一步。
-pub(crate) fn reload_after_undo(app: &mut App, tx: &Sender<HistoryEvent>) {
-    refresh_history(app, tx);
 }
 
 // ===== 事件写回（代次校验的唯一归口，KTD7）=====
@@ -1231,6 +1216,29 @@ mod tests {
             .expect("应在超时内收到一条后台事件")
     }
 
+    /// 喂一条**当前页面代次**的探测结果。
+    ///
+    /// 存在的理由不只是省字：`page_gen: app.history_page_gen` 写在 `handle_history_event(&mut app, ..)`
+    /// 的实参里会触发借用冲突，于是每个调用点都要先 `let pg = app.history_page_gen;`。
+    /// 十几处样板既遮住测试意图，也让"这条事件用的是哪个代次"变成需要逐处核对的细节。
+    /// 刻意**不**封装陈旧代次的情形——那正是被测行为，必须在测试里显式写出代次从哪来。
+    fn feed_probed(app: &mut App, run_id: &str, probe_gen: u64, counts: RestoreCounts) {
+        let page_gen = app.history_page_gen;
+        handle_history_event(
+            app,
+            HistoryEvent::Probed { page_gen, probe_gen, run_id: run_id.into(), counts },
+        );
+    }
+
+    /// 喂一条当前页面代次的撤销报告（同上理由）。
+    fn feed_undone(app: &mut App, run_id: &str, report: UndoReport) {
+        let page_gen = app.history_page_gen;
+        handle_history_event(
+            app,
+            HistoryEvent::Undone { page_gen, run_id: run_id.into(), report },
+        );
+    }
+
     /// 断言"没有发出任何后台任务"。
     ///
     /// 判据首选**代次没有前进**（`probe_run`/`refresh_history` 真发任务时必先递增代次，
@@ -1417,16 +1425,7 @@ mod tests {
         assert_ne!(gen_a, gen_b);
 
         // ① 陈旧成功：丢弃，该行仍是 Probing（B 还在飞）。
-        let pg = app.history_page_gen;
-        handle_history_event(
-            &mut app,
-            HistoryEvent::Probed {
-                page_gen: pg,
-                probe_gen: gen_a,
-                run_id: "r1".into(),
-                counts: counts_with_restorable(5),
-            },
-        );
+        feed_probed(&mut app, "r1", gen_a, counts_with_restorable(5));
         assert_eq!(
             app.history.as_ref().unwrap().probe_of("r1"),
             Some(&ProbeState::Probing),
@@ -1451,16 +1450,7 @@ mod tests {
         );
 
         // ③ B 返回：获胜。
-        let pg = app.history_page_gen;
-        handle_history_event(
-            &mut app,
-            HistoryEvent::Probed {
-                page_gen: pg,
-                probe_gen: gen_b,
-                run_id: "r1".into(),
-                counts: counts_with_restorable(2),
-            },
-        );
+        feed_probed(&mut app, "r1", gen_b, counts_with_restorable(2));
         assert_eq!(
             app.history.as_ref().unwrap().probe_of("r1"),
             Some(&ProbeState::Ready(counts_with_restorable(2))),
@@ -1547,30 +1537,12 @@ mod tests {
         assert!(!start_undo_at_cursor(&mut app, &tx), "探测中不得撤销");
         // ③ 探测结论为 0 项可放回。
         let gen = app.history_probe_gen;
-        let pg = app.history_page_gen;
-        handle_history_event(
-            &mut app,
-            HistoryEvent::Probed {
-                page_gen: pg,
-                probe_gen: gen,
-                run_id: "r1".into(),
-                counts: RestoreCounts { total: 3, skipped_trash_missing: 3, ..RestoreCounts::default() },
-            },
-        );
+        feed_probed(&mut app, "r1", gen, RestoreCounts { total: 3, skipped_trash_missing: 3, ..RestoreCounts::default() });
         assert!(!start_undo_at_cursor(&mut app, &tx), "无可放回项时不得撤销");
         assert!(app.history_undo_thread.is_none());
         assert!(matches!(app.state, AppState::History), "被拦下时不得进入 Undoing");
         // ④ 探测确认有可放回项 → 放行（账本不存在，故线程会立刻回报空报告，但状态必须已转）。
-        let pg = app.history_page_gen;
-        handle_history_event(
-            &mut app,
-            HistoryEvent::Probed {
-                page_gen: pg,
-                probe_gen: gen,
-                run_id: "r1".into(),
-                counts: counts_with_restorable(3),
-            },
-        );
+        feed_probed(&mut app, "r1", gen, counts_with_restorable(3));
         assert!(start_undo_at_cursor(&mut app, &tx), "展开 + 确认可放回后应放行");
         assert!(matches!(app.state, AppState::Undoing { .. }));
         assert!(app.history_undo_thread.is_some(), "写任务必须留下可 join 的句柄");
@@ -1588,16 +1560,7 @@ mod tests {
         app.history.as_mut().unwrap().cursor = 2;
         toggle_expand_at_cursor(&mut app, &tx);
         let gen = app.history_probe_gen;
-        let pg = app.history_page_gen;
-        handle_history_event(
-            &mut app,
-            HistoryEvent::Probed {
-                page_gen: pg,
-                probe_gen: gen,
-                run_id: "r0".into(),
-                counts: counts_with_restorable(1),
-            },
-        );
+        feed_probed(&mut app, "r0", gen, counts_with_restorable(1));
         assert!(start_undo_at_cursor(&mut app, &tx));
         match &app.state {
             AppState::Undoing { run_id } => {
@@ -1616,16 +1579,7 @@ mod tests {
         let (mut app, tx, _rx) = app_in_history(2);
         toggle_expand_at_cursor(&mut app, &tx);
         let gen = app.history_probe_gen;
-        let pg = app.history_page_gen;
-        handle_history_event(
-            &mut app,
-            HistoryEvent::Probed {
-                page_gen: pg,
-                probe_gen: gen,
-                run_id: "r1".into(),
-                counts: counts_with_restorable(2),
-            },
-        );
+        feed_probed(&mut app, "r1", gen, counts_with_restorable(2));
         assert!(start_undo_at_cursor(&mut app, &tx), "第一次应启动");
         assert!(!start_undo_at_cursor(&mut app, &tx), "在途时第二次必须合并");
         if let Some(h) = app.history_undo_thread.take() {
@@ -1639,24 +1593,9 @@ mod tests {
         let (mut app, tx, _rx) = app_in_history(2);
         toggle_expand_at_cursor(&mut app, &tx);
         let gen = app.history_probe_gen;
-        let pg = app.history_page_gen;
-        handle_history_event(
-            &mut app,
-            HistoryEvent::Probed {
-                page_gen: pg,
-                probe_gen: gen,
-                run_id: "r1".into(),
-                counts: counts_with_restorable(3),
-            },
-        );
+        feed_probed(&mut app, "r1", gen, counts_with_restorable(3));
         // 撤销实际只恢复 1 项、2 项落点已消失。
-        let pg = app.history_page_gen;
-        handle_history_event(
-            &mut app,
-            HistoryEvent::Undone {
-                page_gen: pg,
-                run_id: "r1".into(),
-                report: UndoReport {
+        feed_undone(&mut app, "r1", UndoReport {
                     counts: RestoreCounts {
                         restored: 1,
                         skipped_trash_missing: 2,
@@ -1664,9 +1603,7 @@ mod tests {
                         ..RestoreCounts::default()
                     },
                     no_mapping: false,
-                },
-            },
-        );
+                });
         let pending = app.pending_history_undo.as_ref().expect("应记下撤销结果待重载");
         assert_eq!(pending.probed_restorable, Some(3), "落差左值 = 撤销前探测说的 3 项");
         assert_eq!(pending.report.counts.restored, 1);
@@ -1689,23 +1626,8 @@ mod tests {
         let (mut app, tx, _rx) = app_in_history(2);
         probe_run(&mut app, &tx, "r1", false);
         let probe_gen = app.history_probe_gen;
-        let pg = app.history_page_gen;
-        handle_history_event(
-            &mut app,
-            HistoryEvent::Probed {
-                page_gen: pg,
-                probe_gen,
-                run_id: "r1".into(),
-                counts: counts_with_restorable(3),
-            },
-        );
-        let pg = app.history_page_gen;
-        handle_history_event(
-            &mut app,
-            HistoryEvent::Undone {
-                page_gen: pg,
-                run_id: "r1".into(),
-                report: UndoReport {
+        feed_probed(&mut app, "r1", probe_gen, counts_with_restorable(3));
+        feed_undone(&mut app, "r1", UndoReport {
                     counts: RestoreCounts {
                         restored: 1,
                         skipped_trash_missing: 2,
@@ -1713,9 +1635,7 @@ mod tests {
                         ..RestoreCounts::default()
                     },
                     no_mapping: false,
-                },
-            },
-        );
+                });
         assert!(app.pending_history_undo.is_some(), "前置：报告已暂存待重载");
 
         // 重载（模拟 reload_after_undo 之后新快照到达）。
@@ -1863,16 +1783,7 @@ mod tests {
         toggle_expand_at_cursor(&mut app, &tx); // 展开 → 探测 A
         let gen_a = app.history_probe_gen;
         let _ = expect_event(&rx);
-        let pg = app.history_page_gen;
-        handle_history_event(
-            &mut app,
-            HistoryEvent::Probed {
-                page_gen: pg,
-                probe_gen: gen_a,
-                run_id: "r1".into(),
-                counts: counts_with_restorable(5),
-            },
-        );
+        feed_probed(&mut app, "r1", gen_a, counts_with_restorable(5));
 
         toggle_expand_at_cursor(&mut app, &tx); // 收起
         toggle_expand_at_cursor(&mut app, &tx); // 再展开 → 必须发出探测 B
@@ -1914,16 +1825,7 @@ mod tests {
         );
 
         // A 迟到回来：槽位已不在 → 无写回资格，不得凭空造出一个结论。
-        let pg = app.history_page_gen;
-        handle_history_event(
-            &mut app,
-            HistoryEvent::Probed {
-                page_gen: pg,
-                probe_gen: gen_a,
-                run_id: "r1".into(),
-                counts: counts_with_restorable(5),
-            },
-        );
+        feed_probed(&mut app, "r1", gen_a, counts_with_restorable(5));
         assert!(
             app.history.as_ref().unwrap().probe_of("r1").is_none(),
             "收起前那次在途探测回来时不得冒充结论"
@@ -1936,6 +1838,66 @@ mod tests {
             "再展开必须重探，而不是复用收起前的结论"
         );
         let _ = expect_event(&rx);
+    }
+
+    #[test]
+    fn expanding_another_row_implicitly_collapses_the_first_and_drops_its_conclusion() {
+        // 第二轮跨模型评审发现：收起有**两条**路径，首版只处理了显式那条。
+        //
+        // 「展开 A → 得到可放回 N 项 → 展开 B」时 A 被隐式收起，但它的探测槽位留着，而
+        // `render_list` 对所有行无条件显示 probe 提示，于是折叠的 A 行继续挂着旧结论；
+        // A 的在途探测也仍有写回资格。此前的测试只覆盖"再按一次 Enter 收起 A"。
+        let (mut app, tx, rx) = app_in_history(3);
+
+        // 展开 A（显示序 0 = "r2"）并拿到结论。
+        toggle_expand_at_cursor(&mut app, &tx);
+        let _ = expect_event(&rx);
+        let gen_a = app.history_probe_gen;
+        feed_probed(&mut app, "r2", gen_a, counts_with_restorable(4));
+        assert!(app.history.as_ref().unwrap().probe_of("r2").is_some(), "前置：A 有结论");
+
+        // 移到 B 并展开 → A 被隐式收起。
+        cursor_down(&mut app, 1);
+        toggle_expand_at_cursor(&mut app, &tx);
+        let _ = expect_event(&rx);
+
+        let view = app.history.as_ref().unwrap();
+        assert_eq!(view.expanded.as_deref(), Some("r1"), "展开的应是 B");
+        assert!(
+            view.probe_of("r2").is_none(),
+            "隐式收起的 A 必须一并丢掉探测结论——否则折叠的 A 行会继续显示「可放回 4 项」"
+        );
+        assert!(view.probe_of("r1").is_some(), "B 应处于探测中");
+
+        // A 的迟到响应也不得写回。
+        feed_probed(&mut app, "r2", gen_a, counts_with_restorable(9));
+        assert!(
+            app.history.as_ref().unwrap().probe_of("r2").is_none(),
+            "隐式收起后 A 的在途探测回来时不得冒充结论"
+        );
+    }
+
+    #[test]
+    fn only_the_expanded_row_can_hold_a_probe_slot() {
+        // 上面那条的不变量形式：任何时刻 probes 里最多只有正在展开的那一行。
+        // 这条比逐个场景断言更难被将来的改动绕过——新增任何"展开/收起"路径都要满足它。
+        let (mut app, tx, rx) = app_in_history(4);
+        for step in 0..4 {
+            toggle_expand_at_cursor(&mut app, &tx);
+            let _ = expect_event(&rx);
+            let view = app.history.as_ref().unwrap();
+            let open = view.expanded.clone();
+            let keys: Vec<String> = view.probes.keys().cloned().collect();
+            assert!(
+                keys.len() <= 1,
+                "第 {step} 步：probes 里出现了 {} 个槽位 {keys:?}",
+                keys.len()
+            );
+            if let (Some(open), Some(only)) = (open.as_deref(), keys.first()) {
+                assert_eq!(only, open, "第 {step} 步：持有槽位的必须是正在展开的那一行");
+            }
+            cursor_down(&mut app, 1);
+        }
     }
 
     #[test]
@@ -2010,7 +1972,7 @@ mod tests {
         assert!(!m1.trashed_to.exists(), "废纸篓落点应已移走");
 
         // ④ 撤销后整份重载 + 重探：同一条现在应被证明「已在原处」。
-        reload_after_undo(&mut app, &tx);
+        refresh_history(&mut app, &tx);
         let evt = expect_event(&rx);
         handle_history_event(&mut app, evt);
         assert!(matches!(app.state, AppState::History));
