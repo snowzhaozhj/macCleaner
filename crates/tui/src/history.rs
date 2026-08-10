@@ -338,13 +338,27 @@ pub(crate) fn toggle_expand_at_cursor(app: &mut App, tx: &Sender<HistoryEvent>) 
     if already_open {
         if let Some(view) = app.history.as_mut() {
             view.expanded = None;
+            // 收起即**丢弃该行的探测结论**（连同在途那次的写回资格）。
+            //
+            // 三个后果都是想要的：
+            // ① 列表里那句「可放回 N 项」随之消失——它是展开那一刻的时点快照，留在折叠行上
+            //    会被读成当前承诺，而用户可能已经在 Finder 里清空了废纸篓（跨模型评审发现）；
+            // ② 再展开必然重探，于是详情区「此刻的恢复状态」这句话名副其实（R5）；
+            // ③ 槽位没了，收起前那次在途探测回来时 `probe_response_is_current` 直接判否，
+            //    不会冒充"这次展开"的结论。
+            view.probes.remove(&run_id);
         }
         return;
     }
     if let Some(view) = app.history.as_mut() {
         view.expanded = Some(run_id.clone());
     }
-    probe_run(app, tx, &run_id, false);
+    // 每次展开都探测（R5：「展开行时」调用 dry-run 探测）。
+    //
+    // 收起已经清掉了槽位，故这里恒无在途可合并——`force` 的取值对展开路径没有分歧，
+    // 传 `true` 只是把"展开就要一个新鲜结论"这个意图写明。KTD7 允许的在途合并仍然生效，
+    // 但它服务的是撤销后重探那条路径（`probe_run` 自身的判据），不是展开。
+    probe_run(app, tx, &run_id, true);
 }
 
 /// 为某 run 发起探测。`force=false` 时已有结论/在途则合并（不重复发）。
@@ -1839,6 +1853,89 @@ mod tests {
         cursor_down(&mut app, 3);
         cursor_to_edge(&mut app, false);
         assert_eq!(app.history.as_ref().unwrap().cursor, 0);
+    }
+
+    #[test]
+    fn re_expanding_a_row_reprobes_instead_of_reusing_the_old_conclusion() {
+        // R5：「展开行时」探测。收起再展开必须重探——否则详情区那句「此刻的恢复状态」
+        // 会挂着一个任意旧的判定，而废纸篓可能早已被清空、原址可能已被重建。
+        let (mut app, tx, rx) = app_in_history(2);
+        toggle_expand_at_cursor(&mut app, &tx); // 展开 → 探测 A
+        let gen_a = app.history_probe_gen;
+        let _ = expect_event(&rx);
+        let pg = app.history_page_gen;
+        handle_history_event(
+            &mut app,
+            HistoryEvent::Probed {
+                page_gen: pg,
+                probe_gen: gen_a,
+                run_id: "r1".into(),
+                counts: counts_with_restorable(5),
+            },
+        );
+
+        toggle_expand_at_cursor(&mut app, &tx); // 收起
+        toggle_expand_at_cursor(&mut app, &tx); // 再展开 → 必须发出探测 B
+        assert!(
+            app.history_probe_gen > gen_a,
+            "再次展开必须发出新探测，而不是复用上一次的结论"
+        );
+        let _ = expect_event(&rx);
+        assert_eq!(
+            app.history.as_ref().unwrap().probe_of("r1"),
+            Some(&ProbeState::Probing),
+            "重探期间该行应回到「探测中」，不得继续显示旧结论"
+        );
+    }
+
+    #[test]
+    fn collapsing_drops_the_rows_probe_so_an_in_flight_response_cannot_impersonate_it() {
+        // 收起清槽位的三个后果，逐条钉住（跨模型评审发现的两个缺陷合并修在这里）。
+        //
+        // 原先这条测试断言的是"在途时再展开应合并、不得堆叠"，而那恰好把一个**错误**行为
+        // 固化成了护栏：探测 A 可能早已算完、只是还没被主循环消费，于是它随后仍能通过代次
+        // 校验、冒充"这一次展开"的结论。现在收起就把槽位连同写回资格一起丢掉。
+        let (mut app, tx, rx) = app_in_history(2);
+
+        // 展开 → 探测 A 发出。
+        toggle_expand_at_cursor(&mut app, &tx);
+        let gen_a = app.history_probe_gen;
+        let _ = expect_event(&rx);
+        assert_eq!(
+            app.history.as_ref().unwrap().probe_of("r1"),
+            Some(&ProbeState::Probing)
+        );
+
+        // 收起：槽位消失（列表因此不再显示任何结论，R7/时点诚实）。
+        toggle_expand_at_cursor(&mut app, &tx);
+        assert!(
+            app.history.as_ref().unwrap().probe_of("r1").is_none(),
+            "收起必须丢掉该行的探测结论，否则折叠行会把时点快照显示成当前承诺"
+        );
+
+        // A 迟到回来：槽位已不在 → 无写回资格，不得凭空造出一个结论。
+        let pg = app.history_page_gen;
+        handle_history_event(
+            &mut app,
+            HistoryEvent::Probed {
+                page_gen: pg,
+                probe_gen: gen_a,
+                run_id: "r1".into(),
+                counts: counts_with_restorable(5),
+            },
+        );
+        assert!(
+            app.history.as_ref().unwrap().probe_of("r1").is_none(),
+            "收起前那次在途探测回来时不得冒充结论"
+        );
+
+        // 再展开：必然发出新探测（R5「展开行时」探测）。
+        toggle_expand_at_cursor(&mut app, &tx);
+        assert!(
+            app.history_probe_gen > gen_a,
+            "再展开必须重探，而不是复用收起前的结论"
+        );
+        let _ = expect_event(&rx);
     }
 
     #[test]

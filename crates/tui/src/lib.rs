@@ -150,6 +150,23 @@ fn run_app(
     let mut app = App::new();
     let events = EventHandler::new();
 
+    // 事件循环单独一层，为的是让"等写文件系统的线程收尾"覆盖**所有**出口。
+    //
+    // 曾经 join 内联在循环之后，于是只有正常 `break` 才会等：循环体里那十几处
+    // `terminal.draw(..)?` / `terminal.size()?` 一旦返回 `Err`（恢复大批文件时把 PTY 关掉、
+    // 终端断开、写 stdout 失败），`run_app` 就直接返回、`App` 被 drop、`JoinHandle` 随之
+    // **分离**，进程于是可能终止在 `fs::rename` 中途——正是 R16 要消灭的那个窗口，
+    // 只不过走的是错误出口而非用户主动退出（跨模型评审发现）。
+    let loop_result = run_event_loop(terminal, &mut app, &events);
+    join_filesystem_writers(&mut app);
+    loop_result
+}
+
+fn run_event_loop(
+    terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<BufWriter<io::Stdout>>>,
+    app: &mut App,
+    events: &EventHandler,
+) -> Result<()> {
     // Throttle 在动画状态时激活
     let mut throttle: Option<throttle::Throttle> = None;
     // Analyze 专用 channel 和树构建器
@@ -160,18 +177,18 @@ fn run_app(
 
     loop {
         // Throttle 生命周期管理：进入动画状态时创建，离开时 drop
-        if needs_animation(&app) {
+        if needs_animation(app) {
             if throttle.is_none() {
                 // 80ms(~12fps)：显著快于原 200ms(5fps)的顿挫，又不至于让实时列表狂闪
                 throttle = Some(throttle::Throttle::new(Duration::from_millis(80)));
                 // 进入动画态立即画首帧，消除"按 Enter 后旧界面停留 ~100ms"的卡顿感
-                terminal.draw(|f| ui::draw(f, &app))?;
+                terminal.draw(|f| ui::draw(f, app))?;
             }
         } else {
             throttle = None;
         }
 
-        if needs_animation(&app) {
+        if needs_animation(app) {
             // ---- 动画状态分支 ----
             // 每次 select 处理一个事件（与 dua-cli 相同），channel 背压自然限速
 
@@ -224,73 +241,73 @@ fn run_app(
                         break;
                     }
                     handle_key(
-                        &mut app,
+                        app,
                         key.code,
                         key.modifiers,
-                        &events,
+                        events,
                         &mut analyze_rx,
                         &mut tree_builder,
                         &mut sort_rx,
                     );
-                    terminal.draw(|f| ui::draw(f, &app))?;
+                    terminal.draw(|f| ui::draw(f, app))?;
                 }
                 SelectResult::Mouse(m) => {
                     let size = terminal.size()?;
-                    mouse::handle_mouse(&mut app, m, Rect::new(0, 0, size.width, size.height));
-                    terminal.draw(|f| ui::draw(f, &app))?;
+                    mouse::handle_mouse(app, m, Rect::new(0, 0, size.width, size.height));
+                    terminal.draw(|f| ui::draw(f, app))?;
                 }
                 SelectResult::Progress(evt) => {
-                    progress::handle_progress(&mut app, evt);
+                    progress::handle_progress(app, evt);
                     if throttle.as_ref().is_none_or(throttle::Throttle::can_update) {
                         app.tick = app.tick.wrapping_add(1);
-                        terminal.draw(|f| ui::draw(f, &app))?;
+                        terminal.draw(|f| ui::draw(f, app))?;
                     }
                 }
                 SelectResult::Analyze(evt) => match evt {
                     AnalyzeEvent::Finished => {
                         progress::handle_analyze_finished(
-                            &mut app,
+                            app,
                             &mut tree_builder,
                             &mut analyze_rx,
                             &mut sort_rx,
                         );
-                        terminal.draw(|f| ui::draw(f, &app))?;
+                        terminal.draw(|f| ui::draw(f, app))?;
                     }
                     other => {
                         if let Some(ref mut builder) = tree_builder {
-                            progress::handle_analyze_entry(&mut app, other, builder);
+                            progress::handle_analyze_entry(app, other, builder);
                         }
                         if throttle.as_ref().is_none_or(throttle::Throttle::can_update) {
                             app.tick = app.tick.wrapping_add(1);
-                            terminal.draw(|f| ui::draw(f, &app))?;
+                            terminal.draw(|f| ui::draw(f, app))?;
                         }
                     }
                 },
                 SelectResult::SortDone(result) => {
                     if let Ok(sorted_tree) = result {
-                        finish_sorting(&mut app, sorted_tree, &events);
+                        finish_sorting(app, sorted_tree, events);
                     } else {
                         // 排序线程 panic — 彻底清态回菜单（back_to_menu 一并清 marked/pending，
                         // 避免 live 标记漏到下个命令；树已丢失，无从安全剪枝）。
                         app.back_to_menu();
                     }
                     sort_rx = None;
-                    terminal.draw(|f| ui::draw(f, &app))?;
+                    terminal.draw(|f| ui::draw(f, app))?;
                 }
                 SelectResult::History(evt) => {
-                    handle_history_event_and_reload(&mut app, evt, &events);
-                    terminal.draw(|f| ui::draw(f, &app))?;
+                    handle_history_event_and_reload(app, evt, events);
+                    terminal.draw(|f| ui::draw(f, app))?;
                 }
                 SelectResult::Timeout => {
                     if throttle.as_ref().is_none_or(throttle::Throttle::can_update) {
                         app.tick = app.tick.wrapping_add(1);
-                        terminal.draw(|f| ui::draw(f, &app))?;
+                        terminal.draw(|f| ui::draw(f, app))?;
                     }
                 }
             }
         } else {
             // 静态状态：先渲染，再纯阻塞等待事件，零 CPU 开销
-            terminal.draw(|f| ui::draw(f, &app))?;
+            terminal.draw(|f| ui::draw(f, app))?;
 
             crossbeam_channel::select! {
                 recv(events.key_rx) -> key => {
@@ -298,18 +315,18 @@ fn run_app(
                         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
                             break;
                         }
-                        handle_key(&mut app, key.code, key.modifiers, &events, &mut analyze_rx, &mut tree_builder, &mut sort_rx);
+                        handle_key(app, key.code, key.modifiers, events, &mut analyze_rx, &mut tree_builder, &mut sort_rx);
                     }
                 }
                 recv(events.mouse_rx) -> m => {
                     if let Ok(m) = m {
                         let size = terminal.size()?;
-                        mouse::handle_mouse(&mut app, m, Rect::new(0, 0, size.width, size.height));
+                        mouse::handle_mouse(app, m, Rect::new(0, 0, size.width, size.height));
                     }
                 }
                 recv(events.progress_rx) -> evt => {
                     if let Ok(evt) = evt {
-                        progress::handle_progress(&mut app, evt);
+                        progress::handle_progress(app, evt);
                     }
                 }
                 // 静态态也必须收 history 事件：浏览态 `History` 不在 needs_animation 里，
@@ -317,7 +334,7 @@ fn run_app(
                 // 永远停在"探测中"直到用户随便按一个键。
                 recv(events.history_rx) -> evt => {
                     if let Ok(evt) = evt {
-                        handle_history_event_and_reload(&mut app, evt, &events);
+                        handle_history_event_and_reload(app, evt, events);
                     }
                 }
             }
@@ -337,7 +354,7 @@ fn run_app(
     // 只 join、不加超时：删除本身已经结束（`CleaningDone` 已发出才可能走到这里），剩下的只有
     // 一次 JSONL 追加，毫秒级。join 的 Err 只在线程 panic 时出现，而 panic 已被线程内的
     // `catch_unwind` 兜住并回发 Error 事件，故此处忽略返回值即可，不重复上报。
-    join_filesystem_writers(&mut app);
+    join_filesystem_writers(app);
 
     Ok(())
 }
@@ -501,6 +518,15 @@ fn handle_key(
     if key == KeyCode::Char('q') && !matches!(app.state, AppState::Cleaning { .. }) {
         if matches!(app.state, AppState::Menu) {
             app.should_quit = true;
+        } else if matches!(app.state, AppState::HistoryLoading | AppState::History) {
+            // History 直接返回菜单，**不走** `request_leave_to_menu`（R14 的隔离）。
+            //
+            // 那条通用路径会读 `App.marked` 并可能置 `pending_leave`，弹出"已标记 N 项未删除，
+            // 再按一次 q 放弃"——那是 Results/Analyzer 的删除语义。History 一个标记都不产生，
+            // 借道它就把这一页接进了删除确认链：今天 marked 恰好总是空的（进菜单时被清过），
+            // 所以看不出毛病，但只要将来任何路径留下残留标记，History 按 q 就会拒绝第一次返回
+            // 并显示一句与本页无关的删除警告（跨模型评审发现）。
+            app.back_to_menu();
         } else {
             progress::request_leave_to_menu(app, analyze_rx, tree_builder, sort_rx);
         }

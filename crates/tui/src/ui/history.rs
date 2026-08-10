@@ -277,7 +277,10 @@ fn render_list(f: &mut Frame, area: Rect, view: &HistoryView) {
 /// 每一档都只说该档**确实证明了**的事。`Failed` 与"未探测"都只能说"无法判断"——
 /// 把它们折进"已无法自动放回"就是在用一个不知道的事实做具体断言
 /// （见 `docs/solutions/logic-errors/fallback-branch-asserts-what-it-cannot-know.md`）。
-fn physical_state_lines(counts: &crate::history::RestoreCounts) -> Vec<Line<'static>> {
+fn physical_state_lines(
+    counts: &crate::history::RestoreCounts,
+    ledger_restorable_total: usize,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut row = |label: &str, n: usize, color| {
         if n > 0 {
@@ -293,8 +296,21 @@ fn physical_state_lines(counts: &crate::history::RestoreCounts) -> Vec<Line<'sta
     row("已无法自动放回（废纸篓落点缺失）", counts.skipped_trash_missing, theme::ink_muted());
     row("探测失败，无法判断", counts.failed, theme::danger());
     if lines.is_empty() {
+        // 全零计数有**两种**成因，必须分开说（R7：未知只能说无法判断）。
+        //
+        // - 账本里这条本来就没有落点映射（`restorable_total == 0`）：这是个账本事实，
+        //   无需探测即可断言"没有可确定性放回的落点"。
+        // - 账本记着有映射，探测却回了全零：那意味着 `probe_run_at` 没能命中这条记录——
+        //   账本读不出来（权限/被移走，`history::load` 对读失败返回空列表）、或那一行已不在。
+        //   此时**不知道**东西还能不能放回，只能说无法判断；说成"没有落点记录"是在用一个
+        //   不知道的事实做具体断言（跨模型评审发现）。
+        let text = if ledger_restorable_total == 0 {
+            "    这次清理没有可确定性放回的落点记录"
+        } else {
+            "    无法判断此刻能否放回：账本中已读不到这条记录的落点信息"
+        };
         lines.push(Line::from(Span::styled(
-            "    这次清理没有可确定性放回的落点记录",
+            text,
             Style::default().fg(theme::ink_muted()),
         )));
     }
@@ -395,7 +411,7 @@ fn render_detail(f: &mut Frame, area: Rect, view: &HistoryView) {
                         Style::default().fg(theme::activity()),
                     ))),
                     Some(ProbeState::Ready(counts)) => {
-                        lines.extend(physical_state_lines(counts));
+                        lines.extend(physical_state_lines(counts, summary.restorable_total));
                         if counts.restored > 0 {
                             lines.push(Line::from(Span::styled(
                                 "    按 u 把这些项放回原址（不覆盖已存在的原址）",
@@ -528,7 +544,7 @@ mod tests {
             total: 15,
             ..RestoreCounts::default()
         };
-        let text: String = physical_state_lines(&all)
+        let text: String = physical_state_lines(&all, 15)
             .iter()
             .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
             .collect();
@@ -555,7 +571,7 @@ mod tests {
             total: 2,
             ..RestoreCounts::default()
         };
-        let text: String = physical_state_lines(&occupied_only)
+        let text: String = physical_state_lines(&occupied_only, 2)
             .iter()
             .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
             .collect();
@@ -567,16 +583,40 @@ mod tests {
         assert!(!text.contains("无法判断"), "这是已知事实，不是未知：{text}");
     }
 
-    #[test]
-    fn no_mapping_shows_a_plain_statement_not_a_zero_recoverable_claim() {
-        // 全零计数（没有任何落点记录）时给出解释，而不是画一堆「0 项」。
-        let text: String = physical_state_lines(&RestoreCounts::default())
+    /// 把 `physical_state_lines` 的输出拼成一整串，便于文案断言。
+    fn state_text(counts: &RestoreCounts, ledger_restorable_total: usize) -> String {
+        physical_state_lines(counts, ledger_restorable_total)
             .iter()
             .flat_map(|l| l.spans.iter().map(|s| s.content.to_string()))
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn no_mapping_in_the_ledger_is_stated_as_fact_not_as_unknown() {
+        // 账本里本来就没有落点映射：这是个**账本事实**，无需探测即可断言。
+        let text = state_text(&RestoreCounts::default(), 0);
         assert!(
             text.contains("没有可确定性放回的落点记录"),
-            "无落点时应直说，而不是列一串 0：{text}"
+            "账本无映射时应直说，而不是列一串 0：{text}"
+        );
+        assert!(!text.contains("无法判断"), "这不是未知，是已知的账本事实：{text}");
+    }
+
+    #[test]
+    fn all_zero_probe_despite_ledger_mappings_is_reported_as_unknown() {
+        // 账本记着有 3 条映射，探测却回全零 → 说明 probe 没命中这条记录（账本读不出来、
+        // 或那一行已不在）。此刻**不知道**能不能放回，只能说无法判断。
+        //
+        // 变异靶：把这一档折回"没有可确定性放回的落点记录"，本条转红——那是在用一个
+        // 不知道的事实做具体断言，等于告诉用户"东西没了"，而真相可能是账本临时读不到。
+        let text = state_text(&RestoreCounts::default(), 3);
+        assert!(
+            text.contains("无法判断"),
+            "账本有映射而探测全零时只能说无法判断：{text}"
+        );
+        assert!(
+            !text.contains("没有可确定性放回的落点记录"),
+            "不得断言「没有落点」——账本明明记着 3 条：{text}"
         );
     }
 
