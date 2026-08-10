@@ -85,6 +85,24 @@ pub fn hints_for(state: &AppState) -> Vec<KeyHint> {
             KeyHint { keys: "q", desc: "返回菜单", priority: 1 },
         ],
         AppState::Sorting => &[KeyHint { keys: "Esc / Backspace", desc: "取消并返回", priority: 0 }],
+        AppState::HistoryLoading => &[
+            KeyHint { keys: "q / Esc", desc: "返回菜单", priority: 0 },
+        ],
+        AppState::History => &[
+            KeyHint { keys: "↑↓ / jk", desc: "移动", priority: 3 },
+            KeyHint { keys: "PgUp/PgDn / ^u^d", desc: "翻页", priority: 3 },
+            KeyHint { keys: "g / G", desc: "首行 / 末行", priority: 3 },
+            // Enter 只展开/收起并触发探测，**永不撤销**——与 Results 的 "Enter 永不删除"
+            // 同一条纪律。撤销另给独立键位（u），且只在展开且确有可放回项时才生效。
+            KeyHint { keys: "Tab / Enter", desc: "展开/收起(探测状态)", priority: 2 },
+            KeyHint { keys: "u", desc: "撤销这次清理(放回原址)", priority: 0 },
+            KeyHint { keys: "r", desc: "刷新快照", priority: 1 },
+            KeyHint { keys: "q / Esc", desc: "返回菜单", priority: 1 },
+        ],
+        // 恢复进行中：不给退出提示，因为按 q/Esc 此刻只会提示进行中（R16）。
+        AppState::Undoing { .. } => {
+            &[KeyHint { keys: "", desc: "正在放回文件，请稍候...", priority: 0 }]
+        }
     };
 
     specific.iter().chain(GLOBAL).copied().collect()

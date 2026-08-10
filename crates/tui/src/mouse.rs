@@ -20,8 +20,12 @@ const MOUSE_SCROLL_STEP: usize = 3;
 /// `term_area` 为事件时的终端全区，用于重算与渲染同源的 list 布局做命中测试
 /// （渲染函数签名为 `&App` 不可变，改成 `&mut` 过度侵入，故按当前尺寸重跑纯布局函数）。
 pub(crate) fn handle_mouse(app: &mut App, mouse: MouseEvent, term_area: Rect) {
-    // Cleaning 态吞掉所有鼠标（对齐键盘"清理中不响应"守卫，避免中断删除）。
-    if matches!(app.state, AppState::Cleaning { .. }) {
+    // Cleaning / Undoing 吞掉所有鼠标（对齐键盘侧的"进行中不响应"守卫）。
+    //
+    // `Undoing` 必须列在这里：键盘侧已按 R16 拦住 q/Esc，但鼠标是另一个入口——滚轮/点击
+    // 若透传下去会在文件移动期间改变界面状态。只锁键盘等于只锁一半入口，与大文件面板当年
+    // 那个"鼠标点击穿透只读覆盖层"是同一形态的缺陷。
+    if matches!(app.state, AppState::Cleaning { .. } | AppState::Undoing { .. }) {
         return;
     }
     // 删除确认覆盖层：仅滚轮调 confirm_scroll，点击忽略（type-to-confirm 保持键盘）。
@@ -86,6 +90,16 @@ fn mouse_scroll(app: &mut App, down: bool) {
             app.move_cursor_page_down(MOUSE_SCROLL_STEP);
         } else {
             app.move_cursor_page_up(MOUSE_SCROLL_STEP);
+        }
+        return;
+    }
+    // History 列表滚轮：只改显示坐标（与键盘 j/k 同一条 clamp 路径），不解析 run_id、
+    // 不触发探测——滚动是纯导航。
+    if matches!(app.state, AppState::History) {
+        if down {
+            crate::history::cursor_down(app, MOUSE_SCROLL_STEP);
+        } else {
+            crate::history::cursor_up(app, MOUSE_SCROLL_STEP);
         }
         return;
     }
@@ -155,6 +169,26 @@ pub(crate) fn hit_row(list_area: Rect, col: u16, row: u16, cursor: usize, total:
 /// 左键点击：命中测试定位到项 → 移动光标 + 切换标记（分隔行/区域外 no-op）。
 fn mouse_click(app: &mut App, term_area: Rect, col: u16, row: u16) {
     let [_, body, _] = crate::ui::chrome::three_row_layout(term_area);
+
+    // History：点击**只移动显示光标**，不展开、不探测、更不撤销。
+    //
+    // 与 Results 的点击语义（移光标 + 切换标记）刻意不同：那边标记是可逆的纯 UI 状态，
+    // 而这里"展开"会发起后台探测、"撤销"会移动文件。恢复动作只经键盘 `u`，且还要过
+    // `start_undo_at_cursor` 的展开 + 探测确认三道前置——鼠标不是第二条授权路径。
+    if matches!(app.state, AppState::History) {
+        let list_area = crate::ui::history::split_body(body).0;
+        let (cursor, total) = app
+            .history
+            .as_ref()
+            .map_or((0, 0), |v| (v.cursor, v.len()));
+        if let Some(idx) = hit_row(list_area, col, row, cursor, total) {
+            if let Some(view) = app.history.as_mut() {
+                view.cursor = idx;
+                view.clamp_cursor();
+            }
+        }
+        return;
+    }
 
     // Results/Scanning：走 flat_rows + toggle_selection（需整体 &mut app，用 matches! 判分支）。
     if matches!(app.state, AppState::Results | AppState::Scanning { .. }) {
