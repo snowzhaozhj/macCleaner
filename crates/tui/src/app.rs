@@ -1,6 +1,6 @@
 use mc_core::large_files::LargeFileReport;
 use mc_core::models::{CleanReport, DirNode, SafetyLevel, ScanResult};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -66,6 +66,26 @@ pub enum AppState {
     /// 正在排序（finalize 在后台线程执行）。
     /// 排序后进入 Analyzing 恒从根开始（`nav_path`/`cursor` 归零），无需携带任何导航状态。
     Sorting,
+    /// 清理历史加载中（首次进入 History 或手动刷新时的过渡态，KTD2）。
+    ///
+    /// 快照本身存在 `App.history`，故本变体不携带数据：`HistoryLoading → History → Undoing
+    /// → HistoryLoading` 这条环路要反复经过刷新，把快照放在变体里会让每次转换都做一次
+    /// `mem::replace` 搬运，而 `Undoing` 期间列表还得继续渲染在下面。与 `Results` 把结果
+    /// 放在 `App.scan_result` 是同一取舍。
+    HistoryLoading,
+    /// 清理历史浏览（快照在 `App.history`）。
+    ///
+    /// 静态态：不进 `needs_animation`。行级探测的返回靠 history channel 唤醒主循环，
+    /// 不需要按帧轮询——探测中的行显示静态文案而非 spinner。
+    History,
+    /// 正在按 `run_id` 真实放回（`fs::rename` 已在动文件）。
+    ///
+    /// 携带 `run_id` 而非位置：这是**授权身份**，不能在列表刷新/收缩后靠显示坐标复算
+    /// （R6/R10）。q/Esc 在此态只提示进行中、不退出（R16）；程序退出走 join 而非放弃
+    /// （`App::history_undo_thread`）。
+    Undoing {
+        run_id: String,
+    },
 }
 
 /// 当前激活的命令
@@ -140,6 +160,45 @@ pub struct App {
     pub pending_analyzer_delete: Option<PendingAnalyzerDelete>,
     /// 大文件清单面板（只读模态覆盖层）；`Some` 即面板打开。见 [`LargeFilePanel`]。
     pub large_files: Option<LargeFilePanel>,
+    /// 账本文件路径（History 页三类后台任务共用）。
+    ///
+    /// 提到 `App` 上而不是在任务里各自调 `history::default_path()`，与 `purge_path` 是同一
+    /// 先例与同一理由：① 它是**可配置的输入**，不是常量；② 让测试能指向 tempdir——否则任何
+    /// 验证"撤销真的移动了文件"的测试都会去动开发者自己的 `~/.local/state/maccleaner/
+    /// history.jsonl` 和真实废纸篓。③ 顺带让一次页面生命周期内的路径固定，不必反复解析 home。
+    pub history_ledger: PathBuf,
+    /// History 页的快照与逐行状态；`None` 表示尚无快照（首次进入的 `HistoryLoading` 期间）。
+    ///
+    /// 与 `large_files` 一样挂在 `App` 而非 `AppState` 变体里，理由见 `AppState::HistoryLoading`。
+    /// **与 `marked` 完全隔离**：History 不读写它，也不进删除确认链（R14）。
+    pub history: Option<HistoryView>,
+    /// 列表加载/刷新的页面代次（KTD4/KTD7 的 last-issued-wins 判据）。
+    ///
+    /// **只增不重置**，跨"返回菜单再进来"也单调。若在 `back_to_menu` 里归零，一次在途的
+    /// 旧加载（代次 1）就会与下次进入 History 后的新代次 1 撞号，旧快照于是获胜——正是
+    /// 代次机制要消灭的那种陈旧回写。
+    pub history_page_gen: u64,
+    /// 行级探测代次（同上，只增不重置）。
+    ///
+    /// 与 `history_page_gen` 分开是因为二者失效域不同：刷新列表要作废所有探测，而重探
+    /// 单行不该作废列表。故探测事件**两个代次都要校验**（撤销后 KTD6 递增页面代次，
+    /// 由此一次性作废全部在途探测）。
+    pub history_probe_gen: u64,
+    /// 刚完成的撤销结果，等待主循环发起 KTD6 的整份重载时带进新视图。
+    ///
+    /// 存在的理由是**职责分离**：`handle_history_event` 是纯 `App` 变换（可脱离终端测试），
+    /// 而重载要 spawn 线程、需要账本路径与 sender，那是主循环的活。故事件处理只把"该重载了
+    /// + 这是刚才的结果"表达在状态上，由主循环消费。
+    ///
+    /// `HistoryView::new` 会清空 probes，所以落差左值必须在此之前就取好
+    /// （见 `UndoOutcome::probed_restorable`）。
+    pub pending_history_undo: Option<UndoOutcome>,
+    /// 撤销线程句柄，退出前 join（R16/KTD4）。
+    ///
+    /// 与 `delete_thread` 同款理由但更硬：撤销正在 `fs::rename` 真移动文件，进程在中途终止
+    /// 会留下"一半放回"的目录状态。只读的加载/探测线程不需要句柄——它们的结果被代次丢弃
+    /// 即可，没有半完成的文件系统副作用。
+    pub history_undo_thread: Option<thread::JoinHandle<()>>,
     /// 上次从清单跳转的**回程锚点**：(目标路径, 当时的清单光标)（KTD4）。
     ///
     /// 清单是可反复取用的待办队列而非一次性传送门（KD1），故 `F` 重开面板要停回上次那一项。
@@ -179,6 +238,12 @@ impl App {
             pending_analyzer_delete: None,
             large_files: None,
             large_files_anchor: None,
+            history_ledger: mc_core::history::default_path(),
+            history: None,
+            history_page_gen: 0,
+            history_probe_gen: 0,
+            pending_history_undo: None,
+            history_undo_thread: None,
         }
     }
 
@@ -600,6 +665,22 @@ impl App {
         self.pending_analyzer_delete = None;
         // 回程锚点属于上一轮分析会话，跨会话残留会让下次打开清单停在一个无关路径上。
         self.large_files_anchor = None;
+        self.leave_history();
+    }
+
+    /// 离开 History 页：丢弃快照并**递增页面代次**作废所有在途的只读任务（KTD4）。
+    ///
+    /// 代次递增是这条路径的要害，不是清理的附赠：加载与探测线程仍在飞，它们回来时若代次
+    /// 未变就会把历史数据写进已经切走的界面（AE8）。撤销线程**不**在此取消——它正在移动
+    /// 文件，只能由 `history_undo_thread` 在退出时 join；但它的结果同样被代次挡在门外。
+    ///
+    /// 从 `back_to_menu` 调用，也供"在 History 页按 q"直接复用。
+    pub fn leave_history(&mut self) {
+        self.history = None;
+        // 待重载的撤销结果属于刚离开的那一页；留着会在下次进入 History 时被当成"刚刚撤销过"
+        // 而弹出一份上一轮的报告。
+        self.pending_history_undo = None;
+        self.history_page_gen = self.history_page_gen.wrapping_add(1);
     }
 
     /// KTD2 诚实披露：勾选父目录会连带其中**未勾选**的子项一并删除（size 归属已扣除、
@@ -635,6 +716,195 @@ impl App {
             }
         }
         out
+    }
+}
+
+/// History 页的一份快照及其逐行 UI 状态。
+///
+/// **快照而非轮询视图**（R4）：`loaded_at` 记下取样时点，界面据此标注"快照于 X"，用户按 `r`
+/// 手动刷新。列表不自动跟随账本变化——账本是三面共享的 append-only 文件，自动刷新会让用户
+/// 正在展开/撤销的那一行在脚下移动。
+///
+/// **逐行状态一律按 `run_id` 索引，绝不按位置**（R10）：刷新与收缩会改变位置，而 `run_id`
+/// 是稳定身份。位置只活在 `cursor` 这一个字段里，且它是**显示坐标**。
+pub struct HistoryView {
+    /// 账本摘要快照（`entries` 按账本顺序 = 时间正序存储，见 `HistoryListing::entries`）。
+    pub listing: crate::history::HistoryListing,
+    /// 显示序 → 存储序的索引置换（KTD3）。
+    ///
+    /// 首版只做倒序（最新在前），但**仍显式存在**而不是让存储直接倒序：刷新、收缩与将来的
+    /// 过滤都不会静默改变动作目标。所有位置动作必经 `run_id_at_display` 翻译，一律走 `.get()`，
+    /// 把陈旧坐标收敛为 no-op 而非 panic 或误命中（见
+    /// `docs/solutions/design-patterns/render-layer-sort-permutation-indices.md`）。
+    pub display_order: Vec<usize>,
+    /// 列表光标，**显示坐标**（不是 `listing.entries` 的下标）。
+    pub cursor: usize,
+    /// 当前展开的行，按稳定 `run_id`（单行展开：详情区只有一块，展开第二行等于收起第一行）。
+    pub expanded: Option<String>,
+    /// 逐 run 的探测状态。键是 `run_id`——列表刷新后仍能对号入座，且撤销后按 KTD6 整份清空。
+    pub probes: HashMap<String, ProbeSlot>,
+    /// 最近一次撤销的结果（含算落差所需的探测侧数字，R9）。
+    pub last_undo: Option<UndoOutcome>,
+    /// 快照取样时点（Unix 秒）。
+    pub loaded_at: u64,
+    /// 加载本身的失败信息。`load_summaries_at` 不返回 `Err`，故这里只承接后台线程 panic
+    /// 被 `catch_unwind` 收敛后的报告——否则 panic 会让界面永远停在 loading。
+    pub load_error: Option<String>,
+}
+
+impl HistoryView {
+    /// 用一份新快照构建视图：置换取倒序（最新在前），光标归零，逐行状态全清。
+    ///
+    /// 撤销后的重载也走这里，故"清空全部 probe 缓存"（KTD6）是构造的自然结果而非额外一步——
+    /// 相同原址可出现在多个 run，放回一个 run 会改变其他行的占用事实，逐行缓存整份失效。
+    pub fn new(listing: crate::history::HistoryListing, loaded_at: u64) -> Self {
+        let display_order = newest_first_order(listing.entries.len());
+        Self {
+            listing,
+            display_order,
+            cursor: 0,
+            expanded: None,
+            probes: HashMap::new(),
+            last_undo: None,
+            loaded_at,
+            load_error: None,
+        }
+    }
+
+    /// 显示行数（== 存储条数；置换是排列，不做过滤）。
+    pub fn len(&self) -> usize {
+        self.display_order.len()
+    }
+
+    /// 把显示坐标翻译成稳定 `run_id`。越界/置换陈旧一律 `None`（no-op），绝不 panic。
+    ///
+    /// 这是 History 页**唯一**的"位置 → 身份"入口：展开、探测、撤销全经此处。绕过它直接用
+    /// `cursor` 索引 `listing.entries` 会在倒序置换下命中错误的 run——U3 的置换测试专门打这个。
+    pub fn run_id_at_display(&self, display_idx: usize) -> Option<&str> {
+        let stored = *self.display_order.get(display_idx)?;
+        self.listing.entries.get(stored).map(|e| e.run_id.as_str())
+    }
+
+    /// 当前光标行的 `run_id`（同上，经置换翻译）。
+    pub fn current_run_id(&self) -> Option<&str> {
+        self.run_id_at_display(self.cursor)
+    }
+
+    /// 按显示坐标取摘要（渲染用）。
+    pub fn summary_at_display(&self, display_idx: usize) -> Option<&crate::history::HistorySummary> {
+        let stored = *self.display_order.get(display_idx)?;
+        self.listing.entries.get(stored)
+    }
+
+    /// 光标所在行是否已展开。
+    pub fn cursor_expanded(&self) -> bool {
+        match (self.expanded.as_deref(), self.current_run_id()) {
+            (Some(open), Some(cur)) => open == cur,
+            _ => false,
+        }
+    }
+
+    /// 某 run 此刻的探测状态（未探测过 → `None`）。
+    pub fn probe_of(&self, run_id: &str) -> Option<&ProbeState> {
+        self.probes.get(run_id).map(|slot| &slot.state)
+    }
+
+    /// 收起当前展开的行（若有），并**丢弃它的探测结论**。
+    ///
+    /// 维持的不变量是：**只有正在展开的那一行才可能持有探测槽位**。由此三件事同时成立：
+    /// ① 折叠行不会显示任何探测结论——那是展开那一刻的时点快照，留在折叠行上会被读成当前
+    ///    承诺，而用户可能已经在 Finder 里清空了废纸篓；
+    /// ② 再展开必然重探（没有槽位可合并），详情区「此刻的恢复状态」这句话名副其实（R5）；
+    /// ③ 收起前那次在途探测回来时 `probe_response_is_current` 判否，不会冒充新一次展开的结论。
+    ///
+    /// **两条收起路径都必须走这里**：显式再按一次 Enter，以及展开另一行造成的**隐式**收起。
+    /// 首版只处理了显式那条，于是"展开 A 看到可放回 N 项 → 展开 B"会把 A 的旧结论一直挂在
+    /// 折叠的 A 行上（第二轮跨模型评审发现）。把它收进一个方法，两条路径就无法各自漂移。
+    pub fn collapse_open_row(&mut self) {
+        if let Some(open) = self.expanded.take() {
+            self.probes.remove(&open);
+        }
+    }
+
+    /// 记下"已为 `run_id` 发出代次为 `gen` 的探测"，并把该行置为探测中。
+    ///
+    /// 同一次转换里既写代次又写状态，故不存在"代次更新了但状态没跟上"的中间态。
+    pub fn mark_probing(&mut self, run_id: &str, gen: u64) {
+        self.probes
+            .insert(run_id.to_string(), ProbeSlot { gen, state: ProbeState::Probing });
+    }
+
+    /// 一条探测响应是否有资格写回：它携带的代次必须**正是该 run 最后一次发出的**那个。
+    ///
+    /// per-run 而非全局判据：全局代次会让"展开第二行"作废第一行仍在途的合法探测，而那次
+    /// 探测的结论对第一行照样有效。撤销后的整份失效不靠这个判据达成——那走 KTD6 的
+    /// 重建视图 + 页面代次递增，双重挡住旧响应。
+    pub fn probe_response_is_current(&self, run_id: &str, gen: u64) -> bool {
+        self.probes.get(run_id).is_some_and(|slot| slot.gen == gen)
+    }
+
+    /// 写回一条**已验代次**的探测结果。调用方须先过 `probe_response_is_current`。
+    pub fn set_probe_state(&mut self, run_id: &str, gen: u64, state: ProbeState) {
+        self.probes.insert(run_id.to_string(), ProbeSlot { gen, state });
+    }
+
+    /// 把光标夹回合法范围（刷新/收缩后调用）。空列表时归零。
+    pub fn clamp_cursor(&mut self) {
+        let last = self.len().saturating_sub(1);
+        self.cursor = self.cursor.min(last);
+    }
+}
+
+/// 倒序置换：显示序 0 是最新一条（存储序末项）。
+///
+/// 独立纯函数便于直接单测"它确实是 0..n 的一个排列且首项指向末存储位"，不必搭出整个视图。
+pub fn newest_first_order(len: usize) -> Vec<usize> {
+    (0..len).rev().collect()
+}
+
+/// 一行的探测槽位：状态 + 该行**最后一次发出**的探测代次。
+///
+/// 代次与状态同住一个槽位，是为了让"这条响应还算不算数"只有一个判据来源。分成两个并行
+/// 的 `HashMap` 会多出一种失败模式：代次表更新了而状态表没有（或反之），于是一条陈旧响应
+/// 恰好对上残留代次就获胜了。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeSlot {
+    pub gen: u64,
+    pub state: ProbeState,
+}
+
+/// 单行探测状态（R7 的五类物理事实由 `RestoreCounts` 承载，本枚举只表达"探测这件事"的进展）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProbeState {
+    /// 探测在途。界面显示静态"探测中"，不显示任何可放回结论——时点探测不是承诺。
+    Probing,
+    /// 探测完成，五类计数就绪。
+    Ready(crate::history::RestoreCounts),
+    /// 探测失败（后台 panic 等）。文案只能说"无法判断"，绝不落入"已无法放回"这类具体断言。
+    Failed(String),
+}
+
+/// 一次撤销的结果 + 算探测—执行落差所需的左值（R9）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoOutcome {
+    pub run_id: String,
+    pub report: crate::history::UndoReport,
+    /// 撤销**之前**那次探测说的可放回项数。`None` 表示当时没有探测结论（不编造左值）。
+    ///
+    /// 存下来而不是撤销后再读 `probes`：KTD6 要求撤销成功即清空全部探测缓存并重载，
+    /// 那之后旧探测已经不在了，落差就再也算不出来。
+    pub probed_restorable: Option<usize>,
+}
+
+impl UndoOutcome {
+    /// 探测—执行落差：探测说可放回 N 项、实际只恢复了 M 项时返回 `Some((N, M))`。
+    ///
+    /// 只在**真的有落差**时返回 `Some`，避免界面对着一致的结果也喋喋不休地"披露"。
+    /// 无探测左值时返回 `None`——没有左值就没有落差可言，不拿 0 冒充。
+    pub fn probe_execution_gap(&self) -> Option<(usize, usize)> {
+        let probed = self.probed_restorable?;
+        let restored = self.report.counts.restored;
+        (probed != restored).then_some((probed, restored))
     }
 }
 

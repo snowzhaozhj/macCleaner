@@ -1,3 +1,4 @@
+pub mod history;
 pub mod menu;
 pub mod scan;
 pub mod results;
@@ -22,6 +23,9 @@ pub fn draw(f: &mut Frame, app: &App) {
         AppState::Analyzing { .. } => analyzer::draw(f, app),
         AppState::AnalyzingLive { .. } => analyzer::draw_live(f, app),
         AppState::Sorting => analyzer::draw_sorting(f, app),
+        AppState::HistoryLoading => history::draw_loading(f, app),
+        AppState::History => history::draw(f, app),
+        AppState::Undoing { .. } => history::draw_undoing(f, app),
     }
 
     // 删除确认覆盖层叠加在当前界面之上（Results 与 Analyzer 共用）

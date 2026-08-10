@@ -35,11 +35,19 @@ pub(crate) fn handle_menu_key(
             if app.menu_index > 0 => {
                 app.menu_index -= 1;
             }
+        // 上界与 `ui::menu::MENU_ITEMS` 的长度绑定，而不是硬写数字——加菜单项时漏改这里
+        // 会让新项永远选不到（编译器不会提醒）。
         KeyCode::Down | KeyCode::Char('j')
-            if app.menu_index < 3 => {
+            if app.menu_index + 1 < crate::ui::menu::MENU_ITEMS.len() => {
                 app.menu_index += 1;
             }
         KeyCode::Enter => {
+            // History 不是 `ActiveCommand`：它不扫描、不产生 `ScanResult`、不参与 `marked`
+            // 与删除授权链（R14），故走独立入口而非塞进 `start_command`。
+            if app.menu_index == crate::ui::menu::HISTORY_MENU_INDEX {
+                crate::history::enter_history(app, events.history_sender());
+                return;
+            }
             let cmd = match app.menu_index {
                 0 => ActiveCommand::Clean,
                 1 => ActiveCommand::Uninstall,

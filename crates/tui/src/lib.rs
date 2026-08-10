@@ -3,6 +3,7 @@ mod app;
 mod command;
 mod delete;
 mod event;
+mod history;
 mod keymap;
 mod mouse;
 mod progress;
@@ -86,6 +87,10 @@ fn needs_animation(app: &App) -> bool {
         app.state,
         AppState::Scanning { .. } | AppState::Cleaning { .. }
         | AppState::AnalyzingLive { .. } | AppState::Sorting
+        // History 的两个过渡态要转 spinner；浏览态 `History` 刻意**不在**此列——
+        // 它是静态视图，行级探测的返回靠 history channel 唤醒阻塞 select，
+        // 不需要按帧轮询（探测中的行显示静态文案，见 ui/history.rs）。
+        | AppState::HistoryLoading | AppState::Undoing { .. }
     )
 }
 
@@ -95,6 +100,7 @@ enum SelectResult {
     Progress(ProgressEvent),
     Analyze(AnalyzeEvent),
     SortDone(std::result::Result<DirNode, crossbeam_channel::RecvError>),
+    History(history::HistoryEvent),
     Timeout,
 }
 
@@ -123,12 +129,76 @@ fn finish_sorting(app: &mut App, sorted_tree: DirNode, events: &EventHandler) {
     }
 }
 
+/// 消费一条 History 事件，并在撤销刚完成时接上 KTD6 的**整份重载**。
+///
+/// 拆成这个薄壳的理由是职责分离：`history::handle_history_event` 是纯 `App` 变换（可脱离
+/// 终端与线程测试），它只把"该重载了"表达为 `pending_history_undo` + `HistoryLoading`；
+/// 真正 spawn 加载线程需要 sender，是主循环的活。两段拼在这里，顺序不可换——必须先让
+/// 事件处理取走落差左值（撤销前那次探测的结论），再重载把 probes 清空。
+fn handle_history_event_and_reload(app: &mut App, evt: history::HistoryEvent, events: &EventHandler) {
+    history::handle_history_event(app, evt);
+    // `pending_history_undo` 有值 + 已进入 HistoryLoading，即"撤销刚完成、等着重载"。
+    //
+    // 重载域是**整份快照而不是当前行**（KTD6）：同一原址可被反复清理，放回一个 run 会占住
+    // 原址，使引用同一路径的其他行从"可放回"变成"原址占用"。走 `refresh_history` 即达成
+    // ——它递增页面代次（作废所有在途探测）并重建视图，而 `HistoryView::new` 天然清空
+    // `probes`，故"清缓存"是重建的结果而非额外一步。
+    if app.pending_history_undo.is_some() && matches!(app.state, AppState::HistoryLoading) {
+        history::refresh_history(app, events.history_sender());
+    }
+}
+
 fn run_app(
     terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<BufWriter<io::Stdout>>>,
 ) -> Result<()> {
     let mut app = App::new();
     let events = EventHandler::new();
 
+    // 事件循环单独一层 + `catch_unwind`，为的是让"等写文件系统的线程收尾"覆盖**所有**出口：
+    // 正常 break、`?` 提前返回、以及主线程 panic。三者都能在恢复线程逐项 `fs::rename` 的中途
+    // 结束进程，留下"一部分放回、一部分还在废纸篓"的状态。
+    //
+    // 演进过程（两轮跨模型评审各抓一半）：
+    // ① 最初 join 内联在循环之后，只有正常 break 会等——循环体里十几处
+    //    `terminal.draw(..)?` / `terminal.size()?` 返回 `Err`（关掉 PTY、终端断开、写 stdout
+    //    失败）就直接返回、`App` 被 drop、`JoinHandle` 随之**分离**。拆出 `run_event_loop`
+    //    把 join 提到外面，覆盖了错误出口。
+    // ② 但 panic 仍会 unwind 越过它。`run()` 的 panic hook 只负责恢复终端，不管 join。
+    //    故这里 `catch_unwind` 接住、先 join、再 `resume_unwind` 把 panic 原样抛回去——
+    //    panic 该照常终止程序并被看见，只是不许在文件移动中途终止。
+    //
+    with_writer_join(&mut app, |app| run_event_loop(terminal, app, &events))
+}
+
+/// 跑 `body`，并保证结束前等写文件系统的后台线程收尾——**正常返回、`?` 错误、panic 三条都算**。
+///
+/// panic 那条路径单独说：`run()` 的 panic hook 只恢复终端，不管 join，而 unwind 会直接越过
+/// 调用点之后的语句。故这里 `catch_unwind` 接住、先 join、再 `resume_unwind` 把 panic 原样
+/// 抛回去——panic 该照常终止程序并被看见，只是不许在 `fs::rename` 中途终止。
+///
+/// `AssertUnwindSafe` 是必需的：`&mut App` / `&mut Terminal` 不满足 `UnwindSafe`。这里安全，
+/// 因为 panic 后只 join 线程随即 resume，不再读被 panic 打断的那些状态。
+///
+/// **抽成命名函数同样是为了可测**：内联在 `run_app` 里时，"去掉 `catch_unwind`" 这个变异
+/// 不会让任何测试变红（实测 208 条全绿）——护栏又一次落在需要真终端才能触达的地方。
+/// 现在由 `panicking_loop_still_joins_filesystem_writers` 直接施压。
+fn with_writer_join<F>(app: &mut App, body: F) -> Result<()>
+where
+    F: FnOnce(&mut App) -> Result<()>,
+{
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(app)));
+    join_filesystem_writers(app);
+    match result {
+        Ok(inner) => inner,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+fn run_event_loop(
+    terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<BufWriter<io::Stdout>>>,
+    app: &mut App,
+    events: &EventHandler,
+) -> Result<()> {
     // Throttle 在动画状态时激活
     let mut throttle: Option<throttle::Throttle> = None;
     // Analyze 专用 channel 和树构建器
@@ -139,18 +209,18 @@ fn run_app(
 
     loop {
         // Throttle 生命周期管理：进入动画状态时创建，离开时 drop
-        if needs_animation(&app) {
+        if needs_animation(app) {
             if throttle.is_none() {
                 // 80ms(~12fps)：显著快于原 200ms(5fps)的顿挫，又不至于让实时列表狂闪
                 throttle = Some(throttle::Throttle::new(Duration::from_millis(80)));
                 // 进入动画态立即画首帧，消除"按 Enter 后旧界面停留 ~100ms"的卡顿感
-                terminal.draw(|f| ui::draw(f, &app))?;
+                terminal.draw(|f| ui::draw(f, app))?;
             }
         } else {
             throttle = None;
         }
 
-        if needs_animation(&app) {
+        if needs_animation(app) {
             // ---- 动画状态分支 ----
             // 每次 select 处理一个事件（与 dua-cli 相同），channel 背压自然限速
 
@@ -159,6 +229,7 @@ fn run_app(
                 let key_idx = sel.recv(&events.key_rx);
                 let mouse_idx = sel.recv(&events.mouse_rx);
                 let progress_idx = sel.recv(&events.progress_rx);
+                let history_idx = sel.recv(&events.history_rx);
                 let analyze_idx = analyze_rx.as_ref().map(|rx| sel.recv(rx));
                 let sort_idx = sort_rx.as_ref().map(|rx| sel.recv(rx));
 
@@ -172,6 +243,9 @@ fn run_app(
                     Ok(oper) if oper.index() == progress_idx => oper
                         .recv(&events.progress_rx)
                         .map_or(SelectResult::Timeout, SelectResult::Progress),
+                    Ok(oper) if oper.index() == history_idx => oper
+                        .recv(&events.history_rx)
+                        .map_or(SelectResult::Timeout, SelectResult::History),
                     Ok(oper) if Some(oper.index()) == analyze_idx => {
                         if let Some(ref rx) = analyze_rx {
                             oper.recv(rx)
@@ -199,69 +273,73 @@ fn run_app(
                         break;
                     }
                     handle_key(
-                        &mut app,
+                        app,
                         key.code,
                         key.modifiers,
-                        &events,
+                        events,
                         &mut analyze_rx,
                         &mut tree_builder,
                         &mut sort_rx,
                     );
-                    terminal.draw(|f| ui::draw(f, &app))?;
+                    terminal.draw(|f| ui::draw(f, app))?;
                 }
                 SelectResult::Mouse(m) => {
                     let size = terminal.size()?;
-                    mouse::handle_mouse(&mut app, m, Rect::new(0, 0, size.width, size.height));
-                    terminal.draw(|f| ui::draw(f, &app))?;
+                    mouse::handle_mouse(app, m, Rect::new(0, 0, size.width, size.height));
+                    terminal.draw(|f| ui::draw(f, app))?;
                 }
                 SelectResult::Progress(evt) => {
-                    progress::handle_progress(&mut app, evt);
+                    progress::handle_progress(app, evt);
                     if throttle.as_ref().is_none_or(throttle::Throttle::can_update) {
                         app.tick = app.tick.wrapping_add(1);
-                        terminal.draw(|f| ui::draw(f, &app))?;
+                        terminal.draw(|f| ui::draw(f, app))?;
                     }
                 }
                 SelectResult::Analyze(evt) => match evt {
                     AnalyzeEvent::Finished => {
                         progress::handle_analyze_finished(
-                            &mut app,
+                            app,
                             &mut tree_builder,
                             &mut analyze_rx,
                             &mut sort_rx,
                         );
-                        terminal.draw(|f| ui::draw(f, &app))?;
+                        terminal.draw(|f| ui::draw(f, app))?;
                     }
                     other => {
                         if let Some(ref mut builder) = tree_builder {
-                            progress::handle_analyze_entry(&mut app, other, builder);
+                            progress::handle_analyze_entry(app, other, builder);
                         }
                         if throttle.as_ref().is_none_or(throttle::Throttle::can_update) {
                             app.tick = app.tick.wrapping_add(1);
-                            terminal.draw(|f| ui::draw(f, &app))?;
+                            terminal.draw(|f| ui::draw(f, app))?;
                         }
                     }
                 },
                 SelectResult::SortDone(result) => {
                     if let Ok(sorted_tree) = result {
-                        finish_sorting(&mut app, sorted_tree, &events);
+                        finish_sorting(app, sorted_tree, events);
                     } else {
                         // 排序线程 panic — 彻底清态回菜单（back_to_menu 一并清 marked/pending，
                         // 避免 live 标记漏到下个命令；树已丢失，无从安全剪枝）。
                         app.back_to_menu();
                     }
                     sort_rx = None;
-                    terminal.draw(|f| ui::draw(f, &app))?;
+                    terminal.draw(|f| ui::draw(f, app))?;
+                }
+                SelectResult::History(evt) => {
+                    handle_history_event_and_reload(app, evt, events);
+                    terminal.draw(|f| ui::draw(f, app))?;
                 }
                 SelectResult::Timeout => {
                     if throttle.as_ref().is_none_or(throttle::Throttle::can_update) {
                         app.tick = app.tick.wrapping_add(1);
-                        terminal.draw(|f| ui::draw(f, &app))?;
+                        terminal.draw(|f| ui::draw(f, app))?;
                     }
                 }
             }
         } else {
             // 静态状态：先渲染，再纯阻塞等待事件，零 CPU 开销
-            terminal.draw(|f| ui::draw(f, &app))?;
+            terminal.draw(|f| ui::draw(f, app))?;
 
             crossbeam_channel::select! {
                 recv(events.key_rx) -> key => {
@@ -269,18 +347,26 @@ fn run_app(
                         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
                             break;
                         }
-                        handle_key(&mut app, key.code, key.modifiers, &events, &mut analyze_rx, &mut tree_builder, &mut sort_rx);
+                        handle_key(app, key.code, key.modifiers, events, &mut analyze_rx, &mut tree_builder, &mut sort_rx);
                     }
                 }
                 recv(events.mouse_rx) -> m => {
                     if let Ok(m) = m {
                         let size = terminal.size()?;
-                        mouse::handle_mouse(&mut app, m, Rect::new(0, 0, size.width, size.height));
+                        mouse::handle_mouse(app, m, Rect::new(0, 0, size.width, size.height));
                     }
                 }
                 recv(events.progress_rx) -> evt => {
                     if let Ok(evt) = evt {
-                        progress::handle_progress(&mut app, evt);
+                        progress::handle_progress(app, evt);
+                    }
+                }
+                // 静态态也必须收 history 事件：浏览态 `History` 不在 needs_animation 里，
+                // 行级探测的返回全靠这一路唤醒阻塞的 select。漏掉它，展开一行后详情区会
+                // 永远停在"探测中"直到用户随便按一个键。
+                recv(events.history_rx) -> evt => {
+                    if let Ok(evt) = evt {
+                        handle_history_event_and_reload(app, evt, events);
                     }
                 }
             }
@@ -291,20 +377,38 @@ fn run_app(
         }
     }
 
-    // 退出前等一次后台删除线程（跨模型对抗性评审发现的丢账本窗口）。
-    //
-    // `CleaningDone` 由 `Cleaner::execute` 在 `Engine::clean` **内部**发出，故界面转到 Done 时
-    // 线程可能还没走到写账本那一句。此刻用户按 Ctrl+C，上面的 break 让 run_app 返回、进程终止，
-    // 那次清理就永远没有账本行——文件已在废纸篓里却撤销不了，正是本轮要消灭的不可反悔。
-    //
-    // 只 join、不加超时：删除本身已经结束（`CleaningDone` 已发出才可能走到这里），剩下的只有
-    // 一次 JSONL 追加，毫秒级。join 的 Err 只在线程 panic 时出现，而 panic 已被线程内的
-    // `catch_unwind` 兜住并回发 Error 事件，故此处忽略返回值即可，不重复上报。
+    // 这里**不** join：收尾由 `run_app` 统一负责，它同时覆盖正常返回、`?` 错误出口与 panic
+    // 三条路径。在此再 join 一次是无害的（外层随后拿到 None 空转），但会造成两个真源——
+    // 读代码的人无法判断哪一处才是保证，改动时也容易只改一处。
+    Ok(())
+}
+
+/// 退出前等待所有**正在修改文件系统**的后台线程收尾。
+///
+/// 两条都必须等，理由不同但同一性质——进程终止在半路会留下用户无从得知的中间状态：
+/// - `delete_thread`：`CleaningDone` 由 `Cleaner::execute` 在 `Engine::clean` **内部**发出，
+///   故界面转到 Done 时线程可能还没走到写账本那一句。此刻 Ctrl+C，那次清理就永远没有账本行
+///   ——文件已在废纸篓里却撤销不了，正是本轮要消灭的不可反悔。
+/// - `history_undo_thread`：`restore` 正在 `fs::rename` **逐项**把文件移回原址，中途终止会
+///   留下"一部分放回、一部分还在废纸篓"。用户按 q/Esc 时已被明确告知"退出会等待完成"
+///   （见 `handle_key` 的 `Undoing` 守卫），这里就是那句承诺的兑现处。
+///
+/// 只读的历史加载/探测线程刻意**不**等：它们没有半完成的副作用，结果被代次丢弃即可，
+/// 而账本很大时一次加载可能耗时可观，为它挂住退出是纯粹的体验损失。
+///
+/// 不设超时：两者都是有限项的文件操作，且 join 的 `Err` 只在线程 panic 时出现，
+/// 而 panic 已被线程内的 `catch_unwind` 兜住并回发事件，故忽略返回值即可。
+///
+/// **抽成命名函数是为了可测**：内联在 `run_app` 尾部时，这条护栏需要真终端才能触达，
+/// 于是"去掉 join"这个变异不会让任何测试变红（首版变异验证实测如此）。现在它有
+/// `exit_path_waits_for_the_undo_thread_to_finish` 直接施压。
+fn join_filesystem_writers(app: &mut App) {
     if let Some(handle) = app.delete_thread.take() {
         let _ = handle.join();
     }
-
-    Ok(())
+    if let Some(handle) = app.history_undo_thread.take() {
+        let _ = handle.join();
+    }
 }
 
 // ===== 键盘处理 =====
@@ -420,11 +524,33 @@ fn handle_key(
     if key != KeyCode::Char('q') {
         app.pending_leave = false;
     }
+    // 恢复进行中按 q/Esc：**不静默丢弃正在移动文件的任务**（R16）。
+    //
+    // 这条守卫必须写在这里、且必须在下面那条 q 分层退出之前：`request_leave_to_menu` 的
+    // `match app.state` 带 `_ => app.back_to_menu()` 兜底，`Undoing` 会落进去，于是界面回到
+    // 菜单而 rename 还在跑——用户以为已经退出，实际文件仍在移动，再按 Ctrl+C 就真的把进程
+    // 终止在半路。加新状态时编译器不会提醒这类兜底漏接，这就是 KTD2 要求逐一人工审计的原因。
+    if matches!(app.state, AppState::Undoing { .. })
+        && matches!(key, KeyCode::Char('q') | KeyCode::Esc | KeyCode::Backspace)
+    {
+        app.status_message =
+            Some("正在把文件放回原址，请等待完成（此时退出会等待其结束，不会中途终止）".into());
+        return;
+    }
     // 分层退出：菜单 q 退出程序；子界面 q = 返回菜单（有已标记项时二次确认）；
     // 清理进行中不响应（避免中断删除）。
     if key == KeyCode::Char('q') && !matches!(app.state, AppState::Cleaning { .. }) {
         if matches!(app.state, AppState::Menu) {
             app.should_quit = true;
+        } else if matches!(app.state, AppState::HistoryLoading | AppState::History) {
+            // History 直接返回菜单，**不走** `request_leave_to_menu`（R14 的隔离）。
+            //
+            // 那条通用路径会读 `App.marked` 并可能置 `pending_leave`，弹出"已标记 N 项未删除，
+            // 再按一次 q 放弃"——那是 Results/Analyzer 的删除语义。History 一个标记都不产生，
+            // 借道它就把这一页接进了删除确认链：今天 marked 恰好总是空的（进菜单时被清过），
+            // 所以看不出毛病，但只要将来任何路径留下残留标记，History 按 q 就会拒绝第一次返回
+            // 并显示一句与本页无关的删除警告（跨模型评审发现）。
+            app.back_to_menu();
         } else {
             progress::request_leave_to_menu(app, analyze_rx, tree_builder, sort_rx);
         }
@@ -499,7 +625,64 @@ fn handle_key(
                 _ => {}
             }
         }
+        // 加载中：只允许退出。旧加载的结果由页面代次丢弃，无需在此取消线程。
+        AppState::HistoryLoading => {
+            if matches!(key, KeyCode::Esc | KeyCode::Backspace) {
+                app.back_to_menu();
+            }
+        }
+        AppState::History => handle_history_key(app, key, modifiers, events),
+        // 恢复进行中：不响应任何导航/动作键。q/Esc 已在上游被 R16 守卫拦下并给出提示，
+        // 走不到这里；其余键一律吞掉，避免在文件移动期间改变界面状态。
+        AppState::Undoing { .. } => {}
     }
+}
+
+/// History 页键盘处理。
+///
+/// **Enter 只展开/收起（并触发探测），永不撤销**——与 Results 的"Enter 永不删除"同一条纪律。
+/// 撤销走独立键位 `u`，且 `start_undo_at_cursor` 还要求该行已展开且探测确认确有可放回项。
+///
+/// 所有位置动作都经 `HistoryView::current_run_id()` 的置换翻译解析稳定 `run_id`；此函数自身
+/// 不碰 `listing.entries` 的下标（R10）。也**完全不触碰 `app.marked`**（R14）。
+fn handle_history_key(app: &mut App, key: KeyCode, modifiers: KeyModifiers, events: &EventHandler) {
+    let tx = events.history_sender();
+    match key {
+        KeyCode::Esc | KeyCode::Backspace => app.back_to_menu(),
+        KeyCode::Up | KeyCode::Char('k') => history::cursor_up(app, 1),
+        KeyCode::Down | KeyCode::Char('j') => history::cursor_down(app, 1),
+        KeyCode::PageUp => history::cursor_up(app, PAGE_STEP),
+        KeyCode::PageDown => history::cursor_down(app, PAGE_STEP),
+        KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => {
+            history::cursor_up(app, PAGE_STEP);
+        }
+        KeyCode::Char('d') if modifiers.contains(KeyModifiers::CONTROL) => {
+            history::cursor_down(app, PAGE_STEP);
+        }
+        KeyCode::Home | KeyCode::Char('g') => history::cursor_to_edge(app, true),
+        KeyCode::End | KeyCode::Char('G') => history::cursor_to_edge(app, false),
+        KeyCode::Tab | KeyCode::Enter => history::toggle_expand_at_cursor(app, tx),
+        KeyCode::Char('r') => history::refresh_history(app, tx),
+        // 撤销：Ctrl+u 已被翻页占用，故这里的裸 `u` 必须排在其后（上面的守卫先匹配 CONTROL）。
+        KeyCode::Char('u') => undo_or_explain(app, tx),
+        _ => {}
+    }
+}
+
+/// 触发撤销；被前置条件拦住时给出一句可操作的解释。
+///
+/// 抽成函数而非在 match 臂里写 `if`：把有副作用的 `start_undo_at_cursor` 放进 match guard
+/// （clippy 的 `collapsible_match` 建议）会让"启动一次真实的文件移动"发生在模式匹配求值中，
+/// 那是个远比多一层缩进更糟的读法。
+fn undo_or_explain(app: &mut App, tx: &crossbeam_channel::Sender<history::HistoryEvent>) {
+    if history::start_undo_at_cursor(app, tx) {
+        return;
+    }
+    // 被拦的几种原因（未展开 / 未探测 / 探测显示无可放回项 / 已有撤销在途）共用一句提示：
+    // 用户此刻需要知道的是"为什么没反应、下一步按什么"，而具体物理状态详情区已逐档列出。
+    app.status_message = Some(
+        "只有展开后探测确认「此刻可放回」的记录才能撤销；按 Enter 展开查看状态".into(),
+    );
 }
 
 // ===== 标记辅助（鼠标与键盘共用） =====
@@ -642,7 +825,9 @@ pub(crate) fn resolve_nav_node<'a>(root: &'a DirNode, nav_path: &[usize]) -> &'a
 
 #[cfg(test)]
 mod tests {
-    use super::{finish_sorting, handle_key, CONFIRM_TOKEN};
+    use super::{
+        finish_sorting, handle_key, join_filesystem_writers, with_writer_join, CONFIRM_TOKEN,
+    };
     use crate::analyzer_ops::collect_marked;
     use crate::app::{App, AppState, ConfirmItem};
     use crate::event::EventHandler;
@@ -2230,5 +2415,131 @@ mod tests {
         let mut c = 0;
         assert!(!scroll_cursor(&mut c, 0, true));
         assert_eq!(c, 0);
+    }
+
+    // ===== 退出生命周期：写文件系统的后台线程必须被等到（R16/KTD4）=====
+
+    #[test]
+    fn exit_path_waits_for_the_undo_thread_to_finish() {
+        // 这条是 U5 六类手工变异里的第六类专用施压点。
+        //
+        // 首版把 join 内联在 `run_app` 尾部，于是"去掉退出 join"这个变异**一个测试都不红**
+        // ——护栏压在了需要真终端才能触达的地方（实测：删掉后 200 条全绿）。现在
+        // `join_filesystem_writers` 是命名函数，可以直接对它施压。
+        //
+        // gate 用 200ms 睡眠而非 channel 握手：没有 join 时断言会在线程置位**之前**执行，
+        // 稳定地红；有 join 时必然在其后，稳定地绿。用握手反而会留下"send 之后线程可能刚好
+        // 已跑完"的偶发绿窗口，那就又变成一个测不准的护栏。
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = finished.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            flag.store(true, Ordering::SeqCst);
+        });
+
+        let mut app = App::new();
+        app.history_undo_thread = Some(handle);
+        assert!(
+            !finished.load(Ordering::SeqCst),
+            "前置：线程此刻还没跑完，否则这条测试压不到任何窗口"
+        );
+
+        join_filesystem_writers(&mut app);
+
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "退出路径必须等到恢复线程跑完——否则进程会终止在 fs::rename 中途，\
+             留下「一部分放回、一部分还在废纸篓」的状态"
+        );
+        assert!(app.history_undo_thread.is_none(), "join 后句柄应已取走");
+    }
+
+    #[test]
+    fn exit_path_also_waits_for_the_delete_thread() {
+        // 同一函数的另一半：写账本的删除线程（既有的丢账本窗口）同样不得被放弃。
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = finished.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            flag.store(true, Ordering::SeqCst);
+        });
+
+        let mut app = App::new();
+        app.delete_thread = Some(handle);
+        join_filesystem_writers(&mut app);
+        assert!(finished.load(Ordering::SeqCst), "退出路径必须等到删除线程写完账本");
+        assert!(app.delete_thread.is_none());
+    }
+
+    #[test]
+    fn panicking_loop_still_joins_filesystem_writers() {
+        // 变异靶：去掉 `with_writer_join` 里的 `catch_unwind`，本条转红。
+        //
+        // panic 会 unwind 越过调用点之后的一切，而 run() 的 panic hook 只恢复终端、不管 join。
+        // 若不接住，主线程 panic 时进程可能终止在恢复线程逐项 rename 的中途——与 R16 要防的是
+        // 同一个窗口，只是走 panic 出口（第二轮跨模型评审发现）。
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = finished.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            flag.store(true, Ordering::SeqCst);
+        });
+
+        let mut app = App::new();
+        app.history_undo_thread = Some(handle);
+
+        // 静音 panic 输出：这条测试**故意**制造 panic，让它照常打印会污染测试日志。
+        let prior_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            with_writer_join(&mut app, |_| panic!("模拟主循环 panic"))
+        }));
+        std::panic::set_hook(prior_hook);
+
+        assert!(caught.is_err(), "panic 必须原样抛回，不得被吞掉");
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "panic 路径也必须先等恢复线程收尾——否则进程会在 fs::rename 中途终止"
+        );
+    }
+
+    #[test]
+    fn with_writer_join_waits_on_the_error_exit_too() {
+        // `?` 错误出口（关掉 PTY、写 stdout 失败）同样不得绕过收尾。
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let finished = Arc::new(AtomicBool::new(false));
+        let flag = finished.clone();
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            flag.store(true, Ordering::SeqCst);
+        });
+
+        let mut app = App::new();
+        app.history_undo_thread = Some(handle);
+
+        let result = with_writer_join(&mut app, |_| Err(anyhow::anyhow!("终端写失败")));
+
+        assert!(result.is_err(), "错误必须原样返回");
+        assert!(finished.load(Ordering::SeqCst), "错误出口也必须先等恢复线程收尾");
+    }
+
+    #[test]
+    fn exit_path_is_a_noop_without_filesystem_writers() {
+        // 没有写任务时不得挂住退出（也不得 panic）。
+        let mut app = App::new();
+        join_filesystem_writers(&mut app);
+        assert!(app.delete_thread.is_none());
+        assert!(app.history_undo_thread.is_none());
     }
 }

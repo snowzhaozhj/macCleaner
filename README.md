@@ -40,6 +40,8 @@ cargo install --locked --path crates/cli
 maccleaner
 ```
 
+菜单里除 Clean / Uninstall / Analyze / Purge 之外还有 **History**：回看历次清理，展开某一条会实时探测它此刻还能不能放回，确认后可把那次清理的项从废纸篓移回原址（按该次运行的 ID 精确命中，不是「撤销最近一次」）。
+
 先看不删，是任何清理命令都支持的：
 
 ```bash
