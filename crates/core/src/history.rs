@@ -17,21 +17,34 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::{CleanReport, ScanItem};
+use crate::models::{CleanReport, ScanItem, CATEGORY_UNCATEGORIZED};
 
-/// 账本记录的命令类型。序列化为小写字符串（`"clean"` / `"purge"` / `"orphans"`），
-/// 便于人读与外部消费。
+/// 账本记录的命令类型。序列化为小写字符串（`"clean"` / `"purge"` / `"orphans"` /
+/// `"uninstall"` / `"analyze"`），便于人读与外部消费。
 ///
 /// `Orphans` 是后加的：孤儿清理此前被错记为 `Clean`，而 `maccleaner history` 与
 /// `maccleaner undo` 都用 `label()` 渲染类型列——即用户今天就在 CLI 里看到孤儿清理显示为
-/// "clean"。旧账本行不含 `"orphans"` 值，故加变体对读旧行完全兼容；反向（旧版本二进制读到
-/// 新写的 `"orphans"` 行）会当作坏行跳过，即降级为少显示一条，不是崩溃或误恢复。
+/// "clean"。旧账本行不含 `"orphans"` 值，故加变体对读旧行完全兼容。
+///
+/// `Uninstall` 与 `Analyze` 同理后加（覆盖补齐轮）。**不得**把它们挂到 `Clean` 上省事：
+/// 类型列撒谎在本仓有先例被当作真 bug 修过（就是上面那条孤儿显示成 clean）。
+///
+/// **变体名此后不可更改。** 名字即磁盘格式：改名会让所有已写出的该类型行变成坏行。
+///
+/// **旧版本二进制读到新值的代价，按面各不相同**（覆盖补齐轮的 KTD8）：
+/// - TUI 与 GUI 走 `load_with_skipped` 并用警示色渲染「有 N 行无法解析」——降级可见。
+/// - CLI 曾经是唯一沉默的一面（`load` 丢弃跳过计数），于是旧 CLI 的无参 `undo` 会跳过新类型行、
+///   **静默命中更早的一次清理并放回它**——正是 `select_entry` 警告的那种劫持，只是劫持源
+///   从并发清理换成了版本偏斜。本轮已把 CLI 拉到同一披露水平；已发布旧二进制的这个行为
+///   作为不可挽救的代价接受（宽容解析救不了已发布的二进制）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HistoryCommand {
     Clean,
     Purge,
     Orphans,
+    Uninstall,
+    Analyze,
 }
 
 impl HistoryCommand {
@@ -41,8 +54,20 @@ impl HistoryCommand {
             HistoryCommand::Clean => "clean",
             HistoryCommand::Purge => "purge",
             HistoryCommand::Orphans => "orphans",
+            HistoryCommand::Uninstall => "uninstall",
+            HistoryCommand::Analyze => "analyze",
         }
     }
+
+    /// 全部变体。护栏用它对「声明覆盖了哪些命令类型」做集合断言，而不是再抄一遍关键词列表——
+    /// 复述判据的护栏会与判据各自漂移，引用同一判据的护栏不会。
+    pub const ALL: [HistoryCommand; 5] = [
+        HistoryCommand::Clean,
+        HistoryCommand::Purge,
+        HistoryCommand::Orphans,
+        HistoryCommand::Uninstall,
+        HistoryCommand::Analyze,
+    ];
 }
 
 /// 单个分类在一次清理里的回收小结。
@@ -111,7 +136,16 @@ impl HistoryEntry {
         let mut by_cat: BTreeMap<String, (u64, usize)> = BTreeMap::new();
         for item in items {
             if deleted_set.contains(item.path.as_path()) {
-                let e = by_cat.entry(item.category.clone()).or_insert((0, 0));
+                // 空分类归入中立兜底名，既不产出空名统计项、也不丢掉它：丢掉会让下面那条
+                // 「freed == Σcategories.size」失效（它的体积仍计入 report.total_freed），
+                // 产出空名则让界面渲染出一个前导空格加裸体积的行。空分类本身是调用方缺陷，
+                // 拦在源头（各面测试断言自己的路径不产出空分类），这里只负责不放大它。
+                let name = if item.category.is_empty() {
+                    CATEGORY_UNCATEGORIZED.to_string()
+                } else {
+                    item.category.clone()
+                };
+                let e = by_cat.entry(name).or_insert((0, 0));
                 e.0 += item.size;
                 e.1 += 1;
             }
@@ -188,13 +222,25 @@ pub fn record(entry: &HistoryEntry, path: &Path) -> anyhow::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut line = serde_json::to_string(entry)?;
-    line.push('\n');
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)?;
-    file.write_all(line.as_bytes())?;
+    // 负载**前置**一个换行（R33）：上一次写入若在中途失败（磁盘写满、I/O 错误），会留下一段
+    // 没有结尾换行的残尾，而 `O_APPEND` 下无法回退（`set_len` 会砍掉别人的行）。不前置的话，
+    // 下一次成功追加就与残尾拼成一行，**同时**毁掉残尾和这条本来完好的新记录。前置后代价
+    // 上限压回「一行」。触发场景不是理论：这是个磁盘清理工具，用户恰恰在盘满时运行它。
+    // 读取侧无需改动——`load_with_skipped` 已把空行当 JSONL 的正常留白跳过。
+    let payload = format!("\n{}\n", serde_json::to_string(entry)?);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    // 仅用户可读写（R31）。覆盖补齐后账本会逐条列出用户手选删除的私有路径，而
+    // `maccleaner history --json` 会把全部路径吐到标准输出；默认 umask 权限（通常 0644）
+    // 让同机其他用户可读。`mode` 只作用于**创建**，不改已存在文件的权限——不擅自改用户已有文件。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(path)?;
+    file.write_all(payload.as_bytes())?;
     Ok(())
 }
 
@@ -302,7 +348,7 @@ fn gen_run_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{CleanedItem, SafetyLevel};
+    use crate::models::{CleanedItem, SafetyLevel, CATEGORY_ANALYZER_SELECTION};
     use tempfile::tempdir;
 
     fn item(path: &str, size: u64, category: &str) -> ScanItem {
@@ -695,5 +741,234 @@ mod tests {
         let hit = select_entry(&entries, Some("old")).unwrap();
         assert_eq!(hit.run_id, "old");
         assert_eq!(hit.restorable[0].original, PathBuf::from("/a"));
+    }
+
+    // ---- U1：命令类型扩展（覆盖补齐轮）----
+
+    /// 五个变体的标签互不相同，且与 serde 的小写序列化串一致。
+    ///
+    /// 标签与序列化串是**两套独立机制**（`label()` 手写 match、serde 用 `rename_all`），
+    /// 只测其中一套会漏掉两者漂移——而账本类型列渲染用 `label()`、磁盘格式用 serde。
+    #[test]
+    fn all_command_labels_are_distinct_and_match_serialization() {
+        let mut seen = std::collections::HashSet::new();
+        for cmd in HistoryCommand::ALL {
+            assert!(seen.insert(cmd.label()), "标签重复: {}", cmd.label());
+            let json = serde_json::to_string(&cmd).unwrap();
+            assert_eq!(
+                json,
+                format!("\"{}\"", cmd.label()),
+                "序列化串必须与 label() 一致，否则类型列与磁盘格式会各自漂移"
+            );
+        }
+        assert_eq!(seen.len(), 5, "ALL 必须覆盖全部变体");
+    }
+
+    /// 新增的两个类型能写进账本并原样读回。
+    #[test]
+    fn new_command_types_roundtrip_through_the_ledger() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        for cmd in [HistoryCommand::Uninstall, HistoryCommand::Analyze] {
+            let it = item("/x", 1, "分类");
+            let mut report = CleanReport::default();
+            report.add(CleanedItem {
+                path: it.path.clone(),
+                size: 1,
+                success: true,
+                error: None,
+                trashed_to: None,
+                trashed_ino: None,
+            });
+            let entry = HistoryEntry::from_report(cmd, &[&it], &report);
+            record(&entry, &path).unwrap();
+        }
+        let loaded = load(&path);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].command, HistoryCommand::Uninstall);
+        assert_eq!(loaded[1].command, HistoryCommand::Analyze);
+    }
+
+    /// 未知命令类型的行被计入跳过数，且**不影响**同文件里合法行的加载与聚合。
+    ///
+    /// 这是 KTD8 接受「旧二进制读新类型行」代价的前提：坏行只丢自己那一条。
+    #[test]
+    fn unknown_command_line_is_skipped_without_harming_valid_lines() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let it = item("/x", 42, "分类");
+        let mut report = CleanReport::default();
+        report.add(CleanedItem {
+            path: it.path.clone(),
+            size: 42,
+            success: true,
+            error: None,
+            trashed_to: None,
+            trashed_ino: None,
+        });
+        let good = HistoryEntry::from_report(HistoryCommand::Clean, &[&it], &report);
+        record(&good, &path).unwrap();
+        // 模拟旧二进制视角：一个它不认识的类型值。
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"{\"run_id\":\"z\",\"timestamp\":1,\"command\":\"teleport\",\"freed\":9,\"count\":1,\"categories\":[],\"deleted_paths\":[]}\n")
+            .unwrap();
+
+        let (entries, skipped) = load_with_skipped(&path);
+        assert_eq!(skipped, 1, "未知类型行计入跳过数");
+        assert_eq!(entries.len(), 1, "合法行照常加载");
+        assert_eq!(entries[0].freed, 42, "合法行的聚合数值不受坏行影响");
+    }
+
+    /// 上一次写入留下的无换行残尾，不与下一条记录拼成一行（R33）。
+    ///
+    /// 触发场景是磁盘写满或 I/O 错误中途失败——而这是个磁盘清理工具，用户恰恰在盘满时运行它。
+    /// 没有前置换行时，这条测试里的新记录会与残尾拼接成非法 JSON，**两条一起丢**。
+    #[test]
+    fn truncated_tail_does_not_swallow_the_next_record() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        // 一段没有结尾换行的残缺前缀，模拟中途失败的写入。
+        std::fs::write(&path, b"{\"run_id\":\"partial\",\"timestamp\":1,\"comm").unwrap();
+
+        let it = item("/x", 7, "分类");
+        let mut report = CleanReport::default();
+        report.add(CleanedItem {
+            path: it.path.clone(),
+            size: 7,
+            success: true,
+            error: None,
+            trashed_to: None,
+            trashed_ino: None,
+        });
+        let entry = HistoryEntry::from_report(HistoryCommand::Analyze, &[&it], &report);
+        record(&entry, &path).unwrap();
+
+        let (entries, skipped) = load_with_skipped(&path);
+        assert_eq!(entries.len(), 1, "新记录必须完整可读，不被残尾吞掉");
+        assert_eq!(entries[0].freed, 7);
+        assert_eq!(skipped, 1, "残尾自己仍是一条坏行——代价上限就是它这一行");
+    }
+
+    /// 首次写入创建的账本文件只对属主可读写（R31）。
+    ///
+    /// 覆盖补齐后账本会逐条列出用户手选删除的私有路径，而 `history --json` 会把它们
+    /// 全部吐到标准输出；默认 umask 权限（通常 0644）让同机其他用户可读。
+    #[cfg(unix)]
+    #[test]
+    fn newly_created_ledger_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("history.jsonl");
+        let it = item("/x", 1, "分类");
+        let mut report = CleanReport::default();
+        report.add(CleanedItem {
+            path: it.path.clone(),
+            size: 1,
+            success: true,
+            error: None,
+            trashed_to: None,
+            trashed_ino: None,
+        });
+        record(&HistoryEntry::from_report(HistoryCommand::Clean, &[&it], &report), &path).unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "账本含用户私有路径，不得对同机其他用户可读");
+    }
+
+    // ---- U2：分类常量与守恒（覆盖补齐轮）----
+
+    /// 分析器标签陈述来源而非性质，故不能是那些断言性质的兜底词。
+    #[test]
+    fn analyzer_category_states_provenance_not_nature() {
+        assert!(!CATEGORY_ANALYZER_SELECTION.is_empty());
+        for banned in ["其他", "未知", "杂项"] {
+            assert!(
+                !CATEGORY_ANALYZER_SELECTION.contains(banned),
+                "分析器标签必须陈述来源（这批路径从哪来），不能用断言性质的兜底词「{banned}」"
+            );
+        }
+        assert_ne!(
+            CATEGORY_ANALYZER_SELECTION, CATEGORY_UNCATEGORIZED,
+            "分析器来源与空分类兜底是两件事：前者知道来源，后者什么都不知道"
+        );
+    }
+
+    /// 空分类项归入中立兜底名，既不产出空名统计、也不被丢弃，且守恒仍成立。
+    ///
+    /// 丢弃它会让 `freed`（来自清理报告的权威总量）大于各分类之和——账本自己的
+    /// 文档不变量随即失效，而两面 History 同时显示这两个数。
+    #[test]
+    fn empty_category_becomes_neutral_bucket_and_keeps_totals_balanced() {
+        let named = item("/cache/a", 100, "系统缓存");
+        let blank = item("/somewhere/b", 400, "");
+        let items: Vec<&ScanItem> = vec![&named, &blank];
+
+        let mut report = CleanReport::default();
+        for it in [&named, &blank] {
+            report.add(CleanedItem {
+                path: it.path.clone(),
+                size: it.size,
+                success: true,
+                error: None,
+                trashed_to: None,
+                trashed_ino: None,
+            });
+        }
+
+        let entry = HistoryEntry::from_report(HistoryCommand::Analyze, &items, &report);
+
+        assert!(
+            entry.categories.iter().all(|c| !c.name.is_empty()),
+            "不得产出空名分类统计——界面会渲染成一个前导空格加裸体积的行"
+        );
+        let bucket = entry
+            .categories
+            .iter()
+            .find(|c| c.name == CATEGORY_UNCATEGORIZED)
+            .expect("空分类项必须落进中立兜底桶，而不是被丢掉");
+        assert_eq!(bucket.size, 400);
+        assert_eq!(bucket.count, 1);
+        assert!(
+            entry.categories.iter().all(|c| c.name != CATEGORY_ANALYZER_SELECTION),
+            "空分类不得被就近归入分析器来源——那是替调用方猜来源"
+        );
+
+        let sum: u64 = entry.categories.iter().map(|c| c.size).sum();
+        let n: usize = entry.categories.iter().map(|c| c.count).sum();
+        assert_eq!(entry.freed, sum, "总释放量必须等于各分类之和");
+        assert_eq!(entry.count, n, "成功项数必须等于各分类项数之和");
+    }
+
+    /// 只把部分项交给记账时，守恒断言会失败——这正是它存在的理由。
+    ///
+    /// 卸载路径存在按预选筛选的中间步骤，把未筛的项集传给记账（或反之）就会落进这里。
+    #[test]
+    fn totals_diverge_when_recorded_items_are_not_the_deleted_set() {
+        let a = item("/cache/a", 100, "系统缓存");
+        let b = item("/cache/b", 50, "系统缓存");
+        let mut report = CleanReport::default();
+        for it in [&a, &b] {
+            report.add(CleanedItem {
+                path: it.path.clone(),
+                size: it.size,
+                success: true,
+                error: None,
+                trashed_to: None,
+                trashed_ino: None,
+            });
+        }
+
+        // 故意只把 a 交给记账，b 却在报告里成功了。
+        let entry = HistoryEntry::from_report(HistoryCommand::Uninstall, &[&a], &report);
+
+        let sum: u64 = entry.categories.iter().map(|c| c.size).sum();
+        assert_eq!(entry.freed, 150, "freed 来自清理报告的权威总量");
+        assert_ne!(
+            entry.freed, sum,
+            "项集不一致时守恒必然破——各面的记账调用点要传与删除同一批项"
+        );
     }
 }
