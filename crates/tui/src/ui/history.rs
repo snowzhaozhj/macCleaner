@@ -270,7 +270,15 @@ fn render_list(f: &mut Frame, area: Rect, view: &HistoryView) {
                     text::fit_width(&humanize_age(now.saturating_sub(summary.timestamp)), 10),
                     style,
                 ),
-                Span::styled(text::fit_width(&summary.command, 8), style),
+                // 列宽取最长命令标签 + 1 空格分隔，而不是魔数：写死的 8 会把 `uninstall`
+                // （9 宽）截成 `uninstal…`，且下一次新增变体时又会静默截断一次。
+                Span::styled(
+                    text::fit_width(
+                        &summary.command,
+                        mc_core::history::command_label_width() + 1,
+                    ),
+                    style,
+                ),
                 Span::styled(
                     format!("{:>10}", format_size(summary.freed, DECIMAL)),
                     Style::default().fg(theme::ink_muted()),
@@ -527,7 +535,32 @@ mod tests {
             .collect::<String>()
     }
 
+    /// 五类命令标签在列表行里都完整显示，不被列宽截断（R26）。
+    ///
+    /// `uninstall` 是 9 宽，而这一列此前写死 8——`truncate_end` 会把它渲染成 `uninstal…`。
+    /// 类型列是用户判断「这一次是什么操作」的唯一线索，截断掉最后一个字符不改变含义，
+    /// 但下一次新增一个同前缀的类型时就会歧义。断言压的是**渲染产物**，不是宽度常量本身。
+    #[test]
+    fn all_command_labels_render_without_truncation() {
+        let entries: Vec<HistorySummary> = mc_core::history::HistoryCommand::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, cmd)| summary(&format!("r{i}"), 100 + i as u64, cmd.label()))
+            .collect();
+        let app = app_with(entries, 0, 5);
+        let screen = render(100, 20, &app);
+
+        for cmd in mc_core::history::HistoryCommand::ALL {
+            assert!(
+                screen.contains(cmd.label()),
+                "类型标签 `{}` 应完整出现在列表行里，实际屏幕未包含它（很可能被列宽截断）",
+                cmd.label()
+            );
+        }
+    }
+
     // ===== 列表标题的两类披露（R3）=====
+
 
     #[test]
     fn title_shows_count_without_disclosures_when_nothing_was_dropped() {

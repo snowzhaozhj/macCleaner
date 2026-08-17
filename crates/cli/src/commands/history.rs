@@ -39,13 +39,16 @@ pub fn run(cli: &Cli) -> Result<()> {
     println!("清理账本（{}）\n", path.display());
 
     let now = now_unix_secs();
+    // 类型列宽取最长命令标签，不写魔数：写死的 7 装不下 `uninstall`（9 宽），会把后续列的
+    // 对齐挤歪，而下一次新增变体时又会歪一次。
+    let cmd_w = history::command_label_width();
     let mut total_freed: u64 = 0;
     let mut total_count: usize = 0;
     for entry in &entries {
         total_freed += entry.freed;
         total_count += entry.count;
         println!(
-            "  {:<10} {:<7} 释放 {:<10} {} 项",
+            "  {:<10} {:<cmd_w$} 释放 {:<10} {} 项",
             humanize_age(now.saturating_sub(entry.timestamp)),
             entry.command.label(),
             format_size(entry.freed, DECIMAL),

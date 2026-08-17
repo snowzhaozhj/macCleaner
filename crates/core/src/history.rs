@@ -70,6 +70,24 @@ impl HistoryCommand {
     ];
 }
 
+/// 类型列的展示宽度：最长命令标签的宽度。
+///
+/// 不写魔数——新增变体时它自动跟上。写死的宽度会在下一次扩展时静默截断：`uninstall` 是
+/// 9 宽，而 TUI 列表此前上限 8，会把它截成 `uninstal…`；CLI 的最小宽 7 不截断但会把
+/// 后续列的对齐挤歪。
+///
+/// 用 `len()` 当宽度成立的前提是**全部标签都是 ASCII**（它们是命令名，不该本地化——
+/// 账本是磁盘格式，类型值本身就是这些串）。若哪天引入非 ASCII 标签，这里要换成
+/// 按显示宽度计算，`command_labels_are_ascii` 会先红。
+#[must_use]
+pub fn command_label_width() -> usize {
+    HistoryCommand::ALL
+        .iter()
+        .map(|c| c.label().len())
+        .max()
+        .unwrap_or(0)
+}
+
 /// 单个分类在一次清理里的回收小结。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CategoryStat {
@@ -762,6 +780,31 @@ mod tests {
             );
         }
         assert_eq!(seen.len(), 5, "ALL 必须覆盖全部变体");
+    }
+
+    /// 类型列宽度取最长标签，且标签全为 ASCII（用 `len()` 当显示宽度的前提）。
+    ///
+    /// 引入非 ASCII 标签会让 `command_label_width` 的 `len()` 不再等于显示宽度，
+    /// 界面对齐随即歪掉——这条先红，提醒改成按显示宽度计算。
+    #[test]
+    fn command_labels_are_ascii_and_width_covers_the_longest() {
+        for cmd in HistoryCommand::ALL {
+            assert!(
+                cmd.label().is_ascii(),
+                "命令标签是磁盘格式里的类型值，不该本地化: {}",
+                cmd.label()
+            );
+        }
+        let longest = HistoryCommand::ALL
+            .iter()
+            .map(|c| c.label().len())
+            .max()
+            .unwrap();
+        assert_eq!(command_label_width(), longest);
+        assert!(
+            command_label_width() >= "uninstall".len(),
+            "宽度必须容纳最长的那个标签，否则界面会把它截断"
+        );
     }
 
     /// 新增的两个类型能写进账本并原样读回。
