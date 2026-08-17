@@ -11,10 +11,14 @@ use mc_core::history::{self, HistoryEntry};
 use mc_core::restore::{self, RestoreStatus};
 
 use anyhow::Result;
+use std::io::{self, Write};
 
 pub fn run(cli: &Cli, run_id: Option<&str>) -> Result<()> {
     let path = history::default_path();
-    let entries = history::load(&path);
+    // 带跳过计数的入口：跳过的行可能是更新版本写入的新类型行，而它恰好是最近一次清理。
+    // 沉默会让下面的「最近一条」在用户不知情时打到更早的一条——正是 `select_entry` 警告的
+    // 那种劫持，只是劫持源从并发清理换成了版本偏斜。
+    let (entries, skipped) = history::load_with_skipped(&path);
 
     let Some(entry) = history::select_entry(&entries, run_id) else {
         // 找不到目标条目：给定的 run-id 不存在，或账本里根本没有可恢复的记录。
@@ -22,9 +26,11 @@ pub fn run(cli: &Cli, run_id: Option<&str>) -> Result<()> {
             print_empty_json(cli.dry_run)?;
         } else if run_id.is_some() {
             println!("未找到该次清理记录（run-id 不存在）。");
+            super::history::print_skipped_disclosure(skipped);
         } else {
             println!("暂无可确定性恢复的清理记录。");
             print_finder_hint();
+            super::history::print_skipped_disclosure(skipped);
         }
         return Ok(());
     };
@@ -36,8 +42,22 @@ pub fn run(cli: &Cli, run_id: Option<&str>) -> Result<()> {
         } else {
             println!("该次清理（{}）无确定性落点记录，无法自动放回。", entry.command.label());
             print_finder_hint();
+            super::history::print_skipped_disclosure(skipped);
         }
         return Ok(());
+    }
+
+    // 无参路径（未给 run-id）走「最近一条含落点映射的条目」，而补齐账本覆盖后那一条可能是
+    // 一次卸载或一次分析器删除。于是「手滑敲 undo 想撤销上次缓存清理」这条序列会把 .app
+    // 连同残留一起放回 /Applications——放回本身不破坏数据（绝不覆盖原址），代价是惊讶。
+    // 故先说清将要放回的是哪一次，再在非 --yes 时确认一次（与卸载、孤儿清理的确认形态一致）。
+    // JSON 模式不打印散文也不交互：那是脚本消费方，披露会破坏它的输出契约。
+    if run_id.is_none() && !cli.json {
+        print_target_disclosure(entry, skipped);
+        if !cli.dry_run && !cli.yes && !confirm_restore()? {
+            println!("已取消。");
+            return Ok(());
+        }
     }
 
     let report = restore::restore(&entry.restorable, cli.dry_run);
@@ -49,6 +69,55 @@ pub fn run(cli: &Cli, run_id: Option<&str>) -> Result<()> {
 
     render(&report, entry);
     Ok(())
+}
+
+/// 披露无参 `undo` 将要放回的是哪一次清理。
+fn print_target_disclosure(entry: &HistoryEntry, skipped: usize) {
+    let now = super::history::now_unix_secs();
+    for line in target_disclosure_lines(entry, now) {
+        println!("{line}");
+    }
+    super::history::print_skipped_disclosure(skipped);
+}
+
+/// 披露文案。拆成纯函数只为**可测**（与 `skip_reason` 同一理由）：这几句是诚实性的承载点。
+///
+/// 说「账本记录 N 项落点」而不是「将放回 N 项」：**能否放回是此刻的物理事实，不是账本字段**
+/// （见 `CONCEPTS.md` 的「确定性放回」）。`restorable` 非空只说明清理当时捕获到了落点，
+/// 对已清空的废纸篓恒为真——说成「将放回」就是拿一个账本字段去承诺一个物理事实。
+fn target_disclosure_lines(entry: &HistoryEntry, now: u64) -> Vec<String> {
+    let mut out = vec![
+        "将放回这一次清理：".to_string(),
+        format!(
+            "  类型 {} · {} · 账本记录 {} 项落点（实际能放回多少取决于废纸篓现状）",
+            entry.command.label(),
+            super::history::humanize_age(now.saturating_sub(entry.timestamp)),
+            entry.restorable.len(),
+        ),
+    ];
+    if !entry.categories.is_empty() {
+        let cats: Vec<String> = entry
+            .categories
+            .iter()
+            .map(|c| format!("{}（{} 项）", c.name, c.count))
+            .collect();
+        out.push(format!("  分类构成：{}", cats.join("、")));
+    }
+    // run-id 是定向撤销唯一的入口，在这里给出它，用户下次就不必依赖「最近一条」。
+    out.push(format!(
+        "  run-id：{}（定向撤销：maccleaner undo {}）",
+        entry.run_id, entry.run_id
+    ));
+    out
+}
+
+/// 无参 `undo` 的确认。与卸载、孤儿清理同形：提示走 stderr，读 stdin。
+fn confirm_restore() -> Result<bool> {
+    eprint!("\n确认放回？[y/N] ");
+    io::stderr().flush()?;
+    let mut input = String::new();
+    io::stdin().read_line(&mut input)?;
+    Ok(input.trim().eq_ignore_ascii_case("y"))
 }
 
 /// 打印一份空的恢复报告（JSON）。无可恢复项的各降级分支共用，`dry_run` 如实反映本次调用。
@@ -145,5 +214,89 @@ mod tests {
         assert!(occupied.contains("未覆盖"), "应说明未覆盖用户现有文件");
         assert_ne!(occupied, skip_reason(RestoreStatus::AlreadyAtOriginal));
         assert_ne!(occupied, skip_reason(RestoreStatus::SkippedTrashMissing));
+    }
+
+    // ---- 无参 undo 的披露（覆盖补齐轮）----
+
+    fn entry_for(command: mc_core::history::HistoryCommand, cats: &[(&str, usize)]) -> HistoryEntry {
+        HistoryEntry {
+            run_id: "18f3abc-1a2".into(),
+            timestamp: 1_000,
+            command,
+            freed: 1024,
+            count: cats.iter().map(|(_, n)| n).sum(),
+            categories: cats
+                .iter()
+                .map(|(name, n)| mc_core::history::CategoryStat {
+                    name: (*name).to_string(),
+                    size: 512,
+                    count: *n,
+                })
+                .collect(),
+            deleted_paths: vec![std::path::PathBuf::from("/x")],
+            restorable: vec![mc_core::history::RestoreEntry {
+                original: std::path::PathBuf::from("/x"),
+                trashed_to: std::path::PathBuf::from("/T/x"),
+                trashed_ino: 7,
+            }],
+        }
+    }
+
+    /// 披露必须说出**类型**与 run-id，因为无参 undo 打到哪一次已不再显然。
+    ///
+    /// 补齐账本覆盖后「最近一条含落点映射的条目」可能是一次卸载：用户想撤销上次缓存清理，
+    /// 得到的却是把 .app 连同残留放回 /Applications。类型是他判断这件事的唯一线索，
+    /// run-id 是他下次不再依赖「最近一条」的唯一入口。
+    #[test]
+    fn disclosure_names_the_command_type_and_run_id() {
+        let entry = entry_for(mc_core::history::HistoryCommand::Uninstall, &[("应用本体", 1)]);
+        let text = target_disclosure_lines(&entry, 1_060).join("\n");
+
+        assert!(text.contains("uninstall"), "必须说出类型，否则用户不知道打到了哪一次");
+        assert!(text.contains("18f3abc-1a2"), "必须给出 run-id：定向撤销唯一的入口");
+        assert!(text.contains("maccleaner undo 18f3abc-1a2"), "并给出可直接复制的定向命令");
+        assert!(text.contains("应用本体"), "分类构成是「删了什么」的线索");
+        assert!(text.contains("1 分钟前"), "相对时间帮用户对上是哪一次");
+    }
+
+    /// 极性锚点：披露不得把账本字段说成物理承诺。
+    ///
+    /// `restorable` 非空只说明清理当时捕获到了落点，对已清空的废纸篓恒为真。写成
+    /// 「将放回 N 项」就是拿一个账本字段去承诺一个此刻的物理事实。
+    #[test]
+    fn disclosure_does_not_promise_a_physical_outcome() {
+        let entry = entry_for(mc_core::history::HistoryCommand::Analyze, &[]);
+        let text = target_disclosure_lines(&entry, 1_060).join("\n");
+
+        assert!(
+            text.contains("账本记录") && text.contains("取决于废纸篓现状"),
+            "应把 restorable 表述为账本记录，并说明实际结果取决于此刻的废纸篓：{text}"
+        );
+        assert!(
+            !text.contains("将放回 1 项") && !text.contains("可以放回 1 项"),
+            "不得用账本字段承诺物理结果：{text}"
+        );
+        assert!(
+            !text.contains("分类构成"),
+            "无分类时不该输出空的分类构成行：{text}"
+        );
+    }
+
+    /// 坏行披露把「可能来自更新版本」说出来，且无坏行时彻底沉默。
+    ///
+    /// 不说这一句，版本偏斜场景下它会把完好数据一口断定为损坏；而用户被这条噪声训练成
+    /// 忽略它之后，真损坏就没有信号了。
+    #[test]
+    fn skipped_disclosure_admits_version_skew_and_stays_silent_when_clean() {
+        assert!(
+            super::super::history::skipped_disclosure_text(0).is_none(),
+            "没有坏行时不该输出任何东西"
+        );
+        let text = super::super::history::skipped_disclosure_text(2).unwrap();
+        assert!(text.contains('2'), "应说出跳过了几行");
+        assert!(
+            text.contains("更新版本"),
+            "必须容纳「可能来自更新版本写入」这一可能，不把完好数据断定为损坏：{text}"
+        );
     }
 }
