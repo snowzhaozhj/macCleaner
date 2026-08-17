@@ -251,6 +251,10 @@ fn render_list(f: &mut Frame, area: Rect, view: &HistoryView) {
     let start = chrome::window_start(cursor, visible);
     let end = (start + visible).min(total);
     let now = now_unix_secs();
+    // 类型列宽是**列**属性，与 `now` 一样在循环外算一次。取最长命令标签 + 1 空格分隔，
+    // 不写魔数：写死的 8 会把 `uninstall`（9 宽）截成 `uninstal…`，且下一次新增变体时
+    // 又会静默截断一次。
+    let cmd_col_w = mc_core::history::command_label_width() + 1;
 
     let items: Vec<ListItem> = (start..end)
         .filter_map(|display_idx| {
@@ -280,15 +284,7 @@ fn render_list(f: &mut Frame, area: Rect, view: &HistoryView) {
                     text::fit_width(&humanize_age(now.saturating_sub(summary.timestamp)), 10),
                     style,
                 ),
-                // 列宽取最长命令标签 + 1 空格分隔，而不是魔数：写死的 8 会把 `uninstall`
-                // （9 宽）截成 `uninstal…`，且下一次新增变体时又会静默截断一次。
-                Span::styled(
-                    text::fit_width(
-                        &summary.command,
-                        mc_core::history::command_label_width() + 1,
-                    ),
-                    style,
-                ),
+                Span::styled(text::fit_width(&summary.command, cmd_col_w), style),
                 Span::styled(
                     format!("{:>10}", format_size(summary.freed, DECIMAL)),
                     Style::default().fg(theme::ink_muted()),
@@ -548,8 +544,12 @@ mod tests {
     /// 五类命令标签在列表行里都完整显示，不被列宽截断（R26）。
     ///
     /// `uninstall` 是 9 宽，而这一列此前写死 8——`truncate_end` 会把它渲染成 `uninstal…`。
-    /// 类型列是用户判断「这一次是什么操作」的唯一线索，截断掉最后一个字符不改变含义，
-    /// 但下一次新增一个同前缀的类型时就会歧义。断言压的是**渲染产物**，不是宽度常量本身。
+    ///
+    /// **断言压的是截断形态，不是「屏幕含这个词」。** 后者曾经能抓住这个 bug，但覆盖声明
+    /// 改成正面列举五类之后，`clean`/`uninstall`/`analyze` 这些词在声明里**永远**存在，
+    /// 于是「屏幕含 uninstall」恒为真、护栏被另一个单元的文案改动悄悄架空——判据满足、
+    /// 产物撒谎，本仓 `assertion-and-artifact-decoupled-green-lies` 记的正是这类。
+    /// 故这里查每个标签**截断后的形态**是否出现，并在单元级压住宽度契约本身。
     #[test]
     fn all_command_labels_render_without_truncation() {
         let entries: Vec<HistorySummary> = mc_core::history::HistoryCommand::ALL
@@ -558,13 +558,30 @@ mod tests {
             .map(|(i, cmd)| summary(&format!("r{i}"), 100 + i as u64, cmd.label()))
             .collect();
         let app = app_with(entries, 0, 5);
-        let screen = render(100, 20, &app);
+        // 高度取 40：五行必须全部落进可见窗口，否则漏渲染的那几行会让下面的断言
+        // 无从判断（高度 20 时列表区放不下 5 行，clean 那行压根没渲染）。
+        let screen = render(100, 40, &app);
 
+        let width = mc_core::history::command_label_width() + 1;
         for cmd in mc_core::history::HistoryCommand::ALL {
+            let label = cmd.label();
+            // 单元级：列宽契约本身必须容纳这个标签（宽度不足时 fit_width 会补省略号）。
+            let cell = text::fit_width(label, width);
             assert!(
-                screen.contains(cmd.label()),
-                "类型标签 `{}` 应完整出现在列表行里，实际屏幕未包含它（很可能被列宽截断）",
-                cmd.label()
+                !cell.contains('…'),
+                "列宽 {width} 装不下类型标签 `{label}`，会被渲染成 {cell:?}"
+            );
+            // 渲染级：屏幕上必须出现「标签 + 紧跟一个填充空格」。
+            //
+            // 为什么是这个形状而不是「屏幕含这个标签」：`fit_width` 右补空格到列宽，故完整
+            // 渲染的单元格一定是 `label` 后面跟空格；被截断时变成 `uninsta…`（注意是
+            // `max_width - 1` 个字符加省略号，不是少一个字符），于是这个形状消失。
+            // 而覆盖声明里这些词后面跟的是顿号或句号——所以声明满足不了它。这一点是必需的：
+            // 声明改成正面列举五类之后，「屏幕含 uninstall」恒为真，护栏会被声明架空。
+            let cell_in_row = format!("{label} ");
+            assert!(
+                screen.contains(&cell_in_row),
+                "屏幕上没有 `{label}` 的完整单元格（应为标签紧跟填充空格），说明渲染没用上正确的列宽"
             );
         }
     }
