@@ -48,7 +48,8 @@ type CommandResultMap = {
   purge: CleanResponse;
   scan_uninstall: AppInfo[];
   resolve_leftovers: ScanResult;
-  uninstall: CleanReport;
+  // 卸载与 clean/purge/orphans 同形回 CleanResponse（report + run_id 撤销锚点，U6/KTD6）。
+  uninstall: CleanResponse;
   analyze: AnalyzeOutcome;
   cancel_analyze: boolean;
   classify_marked: PathSafety[];

@@ -27,3 +27,17 @@ export const KNOWN_PURGE_CATEGORIES = [
   "Android",
   "JetBrains",
 ] as const;
+
+/**
+ * 应用本体的分类名，镜像 `mc_core::models::CATEGORY_APP_BUNDLE`（三面卸载共用，R9/KTD5）。
+ *
+ * 与上面两组不同，它不是"预印占位行的顺序"，而是一个**跨 IPC 的读取锚点**：卸载审查结果里
+ * 哪一项是应用本体、撤销回执里本体有没有回到原址（R30）、删除成功后该不该把这个应用从列表
+ * 剔除，三件事都以它定位。**Parity 断言见 `categories.test.ts`**（直接读 `core/src/models.rs`
+ * 的常量定义比对），因为光靠注释的弱守卫在这里代价更高：字面量一旦漂移，前端会静默退化。
+ *
+ * 漂移时的退化方向是刻意选过的、两边都 fail-safe：定位不到本体 → 删除后不剪掉该应用
+ * （宁可留一个已卸载的应用在列表里，也不误藏一个仍在装的），撤销回执 → 不对本体是否回位
+ * 下任何结论（说"无法确认"而不是猜）。
+ */
+export const CATEGORY_APP_BUNDLE = "应用本体";

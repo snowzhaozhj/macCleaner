@@ -328,15 +328,20 @@ export function resolveLeftovers(
 /**
  * 阶段三：删除卸载审查出的选中路径（恒移废纸篓）。
  * `confirmToken`：含 Risky 项时须传确认口令，后端二次校验（防绕过 type-to-confirm）。
+ *
+ * 返回 `CleanResponse` 而非裸 `CleanReport`（KTD6，与 clean/purge/orphans 同形）：
+ * `run_id` 是本次账本条目的撤销锚点，为 null 即「无可撤销目标」——无成功项或写账本失败。
+ * 这两种情形共用一个空值是**刻意接受的歧义**：对用户的后果相同（没有一键撤销，退回访达手动放回），
+ * 不为区分它们再加一种响应态。
  */
 export function uninstall(
   paths: string[],
   confirmToken: string,
   onEvent: (e: ProgressEvent) => void,
-): Promise<CleanReport> {
+): Promise<CleanResponse> {
   const channel = new Channel<ProgressEvent>();
   channel.onmessage = onEvent;
-  return invoke<CleanReport>("uninstall", { paths, confirmToken, onEvent: channel });
+  return invoke<CleanResponse>("uninstall", { paths, confirmToken, onEvent: channel });
 }
 
 /**

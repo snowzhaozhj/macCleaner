@@ -433,9 +433,11 @@ export function defaultHandlers(): Handlers {
     purge: { events: [], result: cleanResponse([], 0, { runId: null }) },
     undo: { result: emptyRestoreReport() },
     // Uninstall（plan 021）：进入 tab 即调 scan_uninstall；resolve_leftovers 选应用时触发。
+    // uninstall 回 CleanResponse（U6）；默认 run_id 为 null，即「无可撤销目标」——既有 spec 不因
+    // 多出一个撤销按钮而失配，需要撤销路径的用例显式给 runId。
     scan_uninstall: { result: [] as AppInfo[] },
     resolve_leftovers: { result: scanResult([]) },
-    uninstall: { events: [], result: cleanReport([], 0) },
+    uninstall: { events: [], result: cleanResponse([], 0, { runId: null }) },
     // 原生目录选择器默认「取消」（resolve null）——选择成功的用例自行覆盖为目录路径。
     "plugin:dialog|open": { result: null },
     analyze: {

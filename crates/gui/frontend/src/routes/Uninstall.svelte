@@ -5,6 +5,11 @@
    * bundle 合成一份可审查 `ScanResult`，走与 Clean/Purge 一致的安全预选、证据、type-to-confirm、
    * 移废纸篓删除。因流程与 Clean/Purge（单阶段扫→删）不同，显式定义九态相位机——每状态漏
    * 定义即成空白/冻结屏。残留审查复用 StreamingList（knownOrder=[] 动态类目）+ 删除信任链。
+   *
+   * 删除后的回执带**一键撤销**（U6/R20，与孤儿清理同形）：后端删除时旁路写账本并回传 `run_id`
+   * 作为锚点。撤销成功后**重扫**已安装应用（KTD7）——删除成功时该应用已从列表剔除，而放回可能
+   * 只成功一半，故列表只认磁盘，不认账本里的成功删除路径清单。回执另给一句「本体是否回到原址」
+   * 的判读（R30）：逐项计数说不清「应用回来了没有」。
    */
   import { onMount } from "svelte";
   import {
@@ -13,8 +18,10 @@
     uninstall,
     cancelScan,
     openTrash,
+    undo,
     type AppInfo,
     type CleanReport,
+    type RestoreReport,
   } from "../lib/ipc";
   import {
     computeSegments,
@@ -23,6 +30,7 @@
     shellQuote,
     type LiveItem,
   } from "../lib/format";
+  import { appBundlePathOf, bundleRestoreVerdict } from "../lib/bundle-restore";
   import { withViewTransition } from "../lib/transition";
   import { nextToast, dismissToast, type ToastState } from "../lib/toast";
   import Shell from "../lib/Shell.svelte";
@@ -54,6 +62,14 @@
   let cleaningPath = $state("");
   let lastReport = $state<CleanReport | null>(null);
   let toast = $state<ToastState>(null);
+  // 本次删除写出的账本条目锚点（R5/KTD6）。为 null 即「无可撤销目标」——无成功项或写账本失败，
+  // 两者共用这一个空值是刻意接受的歧义：对用户的后果相同，故回执不显撤销、退回访达手动放回。
+  let lastRunId = $state<string | null>(null);
+  // 本次**确实被删掉的**应用本体路径；本体未删（用户取消勾选/删除失败）时为 null。
+  // 撤销回执据此判本体是否回位（R30）；为 null 时不下任何本体结论。
+  let deletedBundlePath = $state<string | null>(null);
+  // 撤销成功后重扫失败的原因。不静默：撤销放回了应用而列表仍在藏着它，属于界面与磁盘不一致。
+  let rescanError = $state<string | null>(null);
 
   // ---- 阶段一：应用列表派生（搜索过滤 + 体积降序，R3/R4）----
   // 体积降序只依赖 apps，与搜索无关——单独派生，避免每次按键都重排整表
@@ -86,10 +102,16 @@
     computeSegments(reviewCats.map((c) => ({ ...c, size: c.selectedSize }))),
   );
   // 残留说明（AE4/AE10）：无 bundle_id vs 有 bundle_id 但零残留，两措辞须不同。
-  // app 本体始终是 reviewItems[0]（resolve_leftovers 契约：本体在前），故残留数 = 总数 - 1。
-  // 用结构不变量而非匹配「应用」类目串——避免与后端类目文案的跨语言隐式耦合。
+  //
+  // 本体按**分类锚点**定位（`CATEGORY_APP_BUNDLE`，镜像核心层常量，R9/R30），不按「resolve
+  // 契约保证本体是首项」这条位置不变量。此前这里刻意选了位置：那时后端的「应用」只是一句本地
+  // 文案，耦合它等于耦合一个随时会被改的串。KTD5 把它收敛成三面共用的核心层常量之后，取舍翻转了
+  // ——它现在是一个**被设计成读取锚点**的值，两侧漂移由 `categories.test.ts` 直接读 models.rs 拦住，
+  // 而位置契约在删除之后的判读里根本不够用（那时能信的只有项分类与逐项放回状态）。
+  // 锚点取不到时全部退化到 fail-safe 分支：不给残留说明、不剪列表、不对本体是否回位下结论。
+  const bundlePath = $derived(appBundlePathOf(reviewItems));
   const hasBundleId = $derived(!!selectedApp?.bundle_id);
-  const leftoverCount = $derived(Math.max(0, reviewItems.length - 1));
+  const leftoverCount = $derived(Math.max(0, reviewItems.length - (bundlePath ? 1 : 0)));
   const noBundleNote = $derived(phase === "reviewReady" && !hasBundleId);
   const noLeftoverNote = $derived(phase === "reviewReady" && hasBundleId && leftoverCount === 0);
 
@@ -195,30 +217,41 @@
     cleaningPath = "";
     // 清旧回执：否则上次成功删除的 report 会在本次删除 reject（report 为 null）时残留，
     // done 相位把它误当本次成功回执展示、且错误被吞（reliability：destructive op 后须诚实报错）。
+    // 撤销锚点与本体判读同属回执派生态，一并清——留着上一次的 run_id 就等于给本次失败的删除
+    // 配了一个能放回**上一次**清理的按钮。
     lastReport = null;
+    lastRunId = null;
+    deletedBundlePath = null;
+    rescanError = null;
     const uninstalledPath = selectedApp?.path; // 原始 AppInfo 路径，用于从 apps 列表剔除
-    const bundlePath = reviewItems[0]?.path ?? null; // app 本体 canonical 路径（resolve 契约：首项）
+    const targetBundle = bundlePath; // 本体 canonical 路径（按分类锚点定位，见上）
     setPhase("deleting");
     let report: CleanReport | null = null;
+    let runId: string | null = null;
     try {
-      report = await uninstall(paths, token, (e) => {
+      const resp = await uninstall(paths, token, (e) => {
         if (typeof e === "string") return;
         if ("CleaningFile" in e) cleaningPath = e.CleaningFile.path;
         else if ("Error" in e) error = e.Error;
       });
+      report = resp.report;
+      runId = resp.run_id;
     } catch (err) {
       error = String(err);
     }
     if (report) {
       lastReport = report;
+      lastRunId = runId;
+      undoResult = null; // 新一次删除：清掉上次撤销缓存，使本次撤销重新可发 IPC。
+      // 仅当 app 本体确被删除才认定「这个应用被卸载了」（R18/AE9）：用户可能取消勾选本体只删
+      // 残留、或本体删除失败（占用/权限）——那时应用仍在装，既不该从列表剔除，撤销回执也不该
+      // 谈本体回位（correctness/adversarial/reliability 共识）。
+      // targetBundle 与 report.cleaned 同为 canonical 路径；apps 按原始路径剔除。
+      const bundleDeleted =
+        !!targetBundle && report.cleaned.some((c) => c.success && c.path === targetBundle);
+      deletedBundlePath = bundleDeleted ? targetBundle : null;
       if (report.success_count > 0) {
         toast = nextToast(toast, report.success_count, report.total_freed);
-        // 仅当 app 本体确被删除才从缓存剔除该应用（R18/AE9，照 Analyze 删后剪树）：
-        // 用户可能取消勾选本体只删残留、或本体删除失败（占用/权限）——那时应用仍在装、
-        // 列表须保留，否则会误藏一个未卸载的应用（correctness/adversarial/reliability 共识）。
-        // bundlePath 与 report.cleaned 同为 canonical 路径；apps 按原始路径剔除。
-        const bundleDeleted =
-          !!bundlePath && report.cleaned.some((c) => c.success && c.path === bundlePath);
         if (bundleDeleted && uninstalledPath) {
           apps = apps.filter((a) => a.path !== uninstalledPath);
         }
@@ -229,6 +262,70 @@
 
   function restoreInFinder() {
     void openTrash();
+  }
+
+  // ---- 撤销（R20/R22/KTD7）：与孤儿清理回执同形，仅当本次写出账本条目（run_id 非空）时可用。----
+  // 至多发一次 IPC——undoPromise 合并并发、undoResult 缓存有实际放回的结果（逐字照 Orphans）。
+  let undoResult: RestoreReport | null = null;
+  let undoPromise: Promise<RestoreReport> | null = null;
+
+  function runUndo(): Promise<RestoreReport> {
+    const id = lastRunId;
+    if (!id) return Promise.resolve({ outcomes: [], dry_run: false });
+    if (undoResult) return Promise.resolve(undoResult);
+    undoPromise ??= undo(id)
+      .then((r) => {
+        if (r.outcomes.length > 0) {
+          undoResult = r;
+          // 放回动过磁盘 → 重扫，让列表以磁盘为准（下）。
+          void rescanAfterUndo();
+        }
+        return r;
+      })
+      .finally(() => {
+        undoPromise = null;
+      });
+    return undoPromise;
+  }
+
+  /**
+   * 撤销后重扫已安装应用（KTD7/R22）。
+   *
+   * 删除成功时该应用已被从 `apps` 剔除，撤销后必须让它以磁盘为准回来——**不手工往列表里塞回
+   * 一条**：塞回去的是「我们以为的样子」，而放回可能只成功一半（本体因原址被占留在废纸篓，
+   * 残留却全放回了）。同理绝不能拿账本的成功删除路径列表回滚：那份清单含本次没能放回的项，
+   * 用它会让界面显示磁盘上不存在的东西。重扫是唯一以磁盘为准的数据源。
+   *
+   * 停在 done 相位重扫（不切 listLoading）：回执还要给用户读「本体是否回位」这句结论，
+   * 切相位会把它连同回执一起换掉。
+   */
+  async function rescanAfterUndo() {
+    rescanError = null;
+    try {
+      apps = await scanUninstall();
+    } catch (err) {
+      // 不静默：撤销成功但重扫失败时，列表可能仍在藏着一个已经回到磁盘上的应用。
+      rescanError = String(err);
+    }
+  }
+
+  const undoAction = $derived<(() => Promise<RestoreReport>) | null>(
+    lastRunId ? runUndo : null,
+  );
+
+  /**
+   * 回执的补充判读：本体是否回到原址（R30/AE18）。
+   *
+   * 一次卸载是一个语义单元，「已放回 3 项」说不清应用回来了没有——本体因原址被占留在废纸篓、
+   * 残留全部放回，那三项也是真的。判读逻辑在 `bundle-restore.ts`（纯函数、单测覆盖），
+   * 这里只把「哪一项是本体」这个只有路由知道的事实喂给它。
+   */
+  function undoNote(result: RestoreReport): string | null {
+    return bundleRestoreVerdict(result, deletedBundlePath).message;
+  }
+
+  function onUndone() {
+    toast = dismissToast();
   }
 
   // toast 自动消失（6s），同 Clean/Purge。
@@ -256,7 +353,19 @@
   {#snippet summary()}
     {#if phase === "done"}
       {#if lastReport}
-        <CleanReceipt report={lastReport} onRestore={restoreInFinder} />
+        <CleanReceipt
+          report={lastReport}
+          onRestore={restoreInFinder}
+          onUndo={undoAction}
+          {onUndone}
+          {undoNote}
+        />
+        {#if rescanError}
+          <!-- 撤销放回了应用但重扫失败：列表可能仍在藏着一个已回到磁盘的应用，如实说而不静默。 -->
+          <p class="error" role="alert">
+            撤销后重新扫描应用失败：{rescanError}。返回列表后请手动「重新扫描应用」核对。
+          </p>
+        {/if}
       {:else}
         <p class="error" role="alert">卸载失败：{error ?? "未知错误"}</p>
       {/if}
@@ -377,6 +486,9 @@
 
 {#if toast}
   {#key toast.seq}
+    <!-- toast 刻意**不**接真一键撤销（区别于 clean/purge/orphans）：本体是否回到原址这句结论
+         只在回执里呈现（R30），从 toast 撤销会让用户在看不到那句话的情况下撤销掉一个语义单元
+         （本体 + 残留）。此处维持「在访达中恢复」开 Finder，真撤销入口在回执上。 -->
     <UndoToast
       count={toast.count}
       freed={toast.freed}

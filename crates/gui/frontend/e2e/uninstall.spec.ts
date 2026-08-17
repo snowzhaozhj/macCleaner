@@ -6,13 +6,16 @@ import {
   scanItem,
   scanResult,
   cleanStream,
-  cleanReport,
+  cleanResponse,
+  restoreReport,
   type Handlers,
 } from "./support/fixtures";
+import { CATEGORY_APP_BUNDLE } from "../src/lib/categories";
 import type { AppInfo, ScanItem } from "../src/lib/ipc";
 
 // move 7 第二段 Uninstall E2E（plan 021 / AE1–AE10）。两阶段：列应用→选应用解析残留→删除信任链。
 // 关键分支：搜索过滤/零命中、扫描失败、残留预选与降级、纯 Safe 直删、删后剪树、隔离、布局。
+// U6 追加：回执一键撤销（run_id 锚点）、撤销后以**重扫**为准恢复列表、本体是否回位的判读。
 
 const MB = 1024 * 1024;
 
@@ -31,10 +34,15 @@ const NOTES = appInfo("Notes", 80 * MB, {
   bundle_id: "com.apple.Notes",
 });
 
-/** 一条 app + 残留合成的 resolve_leftovers 结果（bundle 在前，残留在后）。 */
+/**
+ * 一条 app + 残留合成的 resolve_leftovers 结果（bundle 在前，残留在后）。
+ *
+ * 本体项的分类用 `CATEGORY_APP_BUNDLE`（镜像核心层常量）——前端就是按这个锚点认本体的
+ * （撤销回执判本体回位、删后剪列表），夹具写别的串等于测了一个后端不会产生的形状。
+ */
 function leftoversFor(app: AppInfo, opts: { safeLeftover?: number; userData?: number } = {}): ScanItem[] {
   const items: ScanItem[] = [
-    scanItem(app.path, app.size, { category: "应用" }),
+    scanItem(app.path, app.size, { category: CATEGORY_APP_BUNDLE }),
   ];
   if (opts.safeLeftover) {
     items.push(scanItem(`~/Library/Caches/${app.bundle_id}`, opts.safeLeftover, { category: "应用残留 (Caches)" }));
@@ -197,7 +205,10 @@ test("AE5/AE7 纯 Safe 删除：无模态，uninstall 空口令触发，回执+�
   await installTauriMock(page, {
     ...uninstallHandlers([SAFARI]),
     resolve_leftovers: { result: scanResult(items) },
-    uninstall: { events: cleanStream(paths, 350 * MB), result: cleanReport(paths, 175 * MB) },
+    uninstall: {
+      events: cleanStream(paths, 350 * MB),
+      result: cleanResponse(paths, 175 * MB, { runId: "uninstall-run-1" }),
+    },
   });
   await gotoUninstall(page);
   await page.getByRole("button", { name: /Safari/ }).click();
@@ -208,13 +219,112 @@ test("AE5/AE7 纯 Safe 删除：无模态，uninstall 空口令触发，回执+�
   expect(call?.args.paths).toEqual(paths);
   expect(call?.args.confirmToken).toBe("");
   await expect(page.getByText(/已释放/)).toBeVisible();
-  await expect(page.getByRole("status")).toContainText("已移到废纸篓");
+  // 按文案定位 toast 而非 role=status：接上真撤销后回执的播报区也是 role=status，
+  // 按角色取会命中两个元素（strict mode 违例）。
+  await expect(page.getByText(/已移到废纸篓 · 释放/)).toBeVisible();
 
-  // KTD5：uninstall 回执不做真 undo——恢复入口仍是「在访达中恢复」（开 Finder），无「撤销清理」。
-  await expect(page.getByRole("button", { name: /撤销清理/ })).toHaveCount(0);
+  // U6/R20：回执带真一键撤销（作用域到摘要区）。
+  await expect(page.locator(".slot-summary").getByRole("button", { name: /撤销清理/ })).toBeVisible();
+  // toast 刻意不接真撤销（本体回位那句结论只在回执里），故它仍是开 Finder 的手动路径。
   await page.getByRole("button", { name: "在访达中恢复" }).first().click();
   expect(await lastCall(page, "open_trash")).not.toBeNull();
+  // 只点了 Finder，没点撤销 → 不得有 undo IPC（撤销必须是显式动作）。
   expect(await callsFor(page, "undo")).toEqual([]);
+});
+
+test("R5 run_id 为空：无可撤销目标时不渲染撤销入口，只留访达手动放回", async ({ page }) => {
+  // 空 run_id 同时表示「无成功项」与「写账本失败」，本轮显式接受这个歧义：两者对用户的
+  // 后果相同——没有一键撤销可用。前端唯一正确反应是不显示那个按钮，而不是显示一个必然失败的。
+  const items = leftoversFor(SAFARI, { safeLeftover: 50 * MB });
+  const paths = [SAFARI.path, `~/Library/Caches/${SAFARI.bundle_id}`];
+  await installTauriMock(page, {
+    ...uninstallHandlers([SAFARI]),
+    resolve_leftovers: { result: scanResult(items) },
+    uninstall: {
+      events: cleanStream(paths, 350 * MB),
+      result: cleanResponse(paths, 175 * MB, { runId: null }),
+    },
+  });
+  await gotoUninstall(page);
+  await page.getByRole("button", { name: /Safari/ }).click();
+  await page.getByRole("button", { name: /移入废纸篓/ }).click();
+
+  await expect(page.getByText(/已释放/)).toBeVisible();
+  await expect(page.locator(".slot-summary").getByRole("button", { name: /撤销清理/ })).toHaveCount(0);
+  await expect(page.locator(".slot-summary")).toContainText("文件在废纸篓中可恢复");
+  expect(await callsFor(page, "undo")).toEqual([]);
+});
+
+test("AE10/R22 撤销成功：以 run_id 调 undo，随后**重扫**应用，被放回的应用重回列表", async ({ page }) => {
+  const items = leftoversFor(SAFARI, { safeLeftover: 50 * MB });
+  const cachePath = `~/Library/Caches/${SAFARI.bundle_id}`;
+  const paths = [SAFARI.path, cachePath];
+  await installTauriMock(page, {
+    ...defaultHandlers(),
+    // 两次 scan_uninstall：进入 tab 一次，撤销成功后重扫一次（磁盘上 Safari 已回来）。
+    scan_uninstall: {
+      sequence: [{ result: [SAFARI, NOTES] }, { result: [SAFARI, NOTES] }],
+    },
+    resolve_leftovers: { result: scanResult(items) },
+    uninstall: {
+      events: cleanStream(paths, 350 * MB),
+      result: cleanResponse(paths, 175 * MB, { runId: "uninstall-run-1" }),
+    },
+    undo: { result: restoreReport({ restored: paths }) },
+  });
+  await gotoUninstall(page);
+  await page.getByRole("button", { name: /Safari/ }).click();
+  await page.getByRole("button", { name: /移入废纸篓/ }).click();
+
+  await page.locator(".slot-summary").getByRole("button", { name: /撤销清理/ }).click();
+  const undoCall = await lastCall(page, "undo");
+  expect(undoCall?.args.runId).toBe("uninstall-run-1");
+  await expect(page.getByText("已放回 2 项")).toBeVisible();
+  // R30：本体回位这句结论必须能读出来，且不得升级成「应用已完整恢复」。
+  await expect(page.locator(".slot-summary")).toContainText("应用本体已回到原址");
+  await expect(page.getByText(/应用已完整恢复/)).toHaveCount(0);
+
+  // KTD7：列表恢复的数据源是重扫（第二次 scan_uninstall），不是手工塞回一条。
+  expect((await callsFor(page, "scan_uninstall")).length).toBe(2);
+  await page.getByRole("button", { name: "返回应用列表" }).click();
+  await expect(page.getByRole("button", { name: /Safari/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Notes/ })).toBeVisible();
+});
+
+test("AE18 本体留在废纸篓、残留全部放回：回执读出本体未回位，列表只恢复真回来的东西", async ({ page }) => {
+  const items = leftoversFor(SAFARI, { safeLeftover: 50 * MB });
+  const cachePath = `~/Library/Caches/${SAFARI.bundle_id}`;
+  const paths = [SAFARI.path, cachePath];
+  await installTauriMock(page, {
+    ...defaultHandlers(),
+    // 重扫返回的磁盘事实：Safari 没回来（原址被别的东西占着），只有 Notes 在装。
+    scan_uninstall: {
+      sequence: [{ result: [SAFARI, NOTES] }, { result: [NOTES] }],
+    },
+    resolve_leftovers: { result: scanResult(items) },
+    uninstall: {
+      events: cleanStream(paths, 350 * MB),
+      result: cleanResponse(paths, 175 * MB, { runId: "uninstall-run-1" }),
+    },
+    // 残留放回成功，本体因原址被占跳过——「已放回 1 项」全对，但应用并没有复原。
+    undo: { result: restoreReport({ restored: [cachePath], skipped: [SAFARI.path] }) },
+  });
+  await gotoUninstall(page);
+  await page.getByRole("button", { name: /Safari/ }).click();
+  await page.getByRole("button", { name: /移入废纸篓/ }).click();
+  await page.locator(".slot-summary").getByRole("button", { name: /撤销清理/ }).click();
+
+  const summary = page.locator(".slot-summary");
+  await expect(summary).toContainText("应用本体未回到原址");
+  await expect(summary).toContainText("原位置已被占用");
+  // 极性成对：不得出现"回位"表述，也不得出现"完整恢复"这种越权承诺。
+  await expect(page.getByText(/应用本体已回到原址/)).toHaveCount(0);
+  await expect(page.getByText(/应用已完整恢复/)).toHaveCount(0);
+
+  // R22：列表以磁盘为准——Safari 没回来就不该出现（拿账本的成功删除路径回滚才会让它出现）。
+  await page.getByRole("button", { name: "返回应用列表" }).click();
+  await expect(page.getByRole("button", { name: /Notes/ })).toBeVisible();
+  await expect(page.getByRole("button", { name: /Safari/ })).toHaveCount(0);
 });
 
 test("AE9 删后剪树：返回列表后已卸载应用被剔除", async ({ page }) => {
@@ -223,7 +333,10 @@ test("AE9 删后剪树：返回列表后已卸载应用被剔除", async ({ page
   await installTauriMock(page, {
     ...uninstallHandlers([SAFARI, NOTES]),
     resolve_leftovers: { result: scanResult(items) },
-    uninstall: { events: cleanStream(paths, 350 * MB), result: cleanReport(paths, 175 * MB) },
+    uninstall: {
+      events: cleanStream(paths, 350 * MB),
+      result: cleanResponse(paths, 175 * MB, { runId: "uninstall-run-1" }),
+    },
   });
   await gotoUninstall(page);
   await page.getByRole("button", { name: /Safari/ }).click();
@@ -241,7 +354,10 @@ test("AE6 隔离（前端面）：uninstall 只带残留审查结果的路径，
   await installTauriMock(page, {
     ...uninstallHandlers([SAFARI]),
     resolve_leftovers: { result: scanResult(items) },
-    uninstall: { events: cleanStream(paths, 350 * MB), result: cleanReport(paths, 175 * MB) },
+    uninstall: {
+      events: cleanStream(paths, 350 * MB),
+      result: cleanResponse(paths, 175 * MB, { runId: "uninstall-run-1" }),
+    },
   });
   await gotoUninstall(page);
   await page.getByRole("button", { name: /Safari/ }).click();
@@ -283,14 +399,21 @@ test("部分失败：本体删除失败但残留成功时应用不被剔除（pr
     // 本体 .app 删除失败，仅缓存成功：success_count>0 但本体仍在。
     uninstall: {
       events: cleanStream([cachePath], 50 * MB, [cachePath]),
-      result: cleanReport(paths, 50 * MB, { fail: [SAFARI.path] }),
+      result: cleanResponse(paths, 50 * MB, { fail: [SAFARI.path], runId: "uninstall-run-1" }),
     },
+    undo: { result: restoreReport({ restored: [cachePath] }) },
   });
   await gotoUninstall(page);
   await page.getByRole("button", { name: /Safari/ }).click();
   await page.getByRole("button", { name: /移入废纸篓/ }).click();
-  await page.getByRole("button", { name: "返回应用列表" }).click();
 
+  // 本体压根没被删掉 → 撤销回执不该谈本体是否"回位"（它从未离开原址），R30 的 not_applicable 档。
+  await page.locator(".slot-summary").getByRole("button", { name: /撤销清理/ }).click();
+  await expect(page.getByText("已放回 1 项")).toBeVisible();
+  await expect(page.getByText(/应用本体已回到原址/)).toHaveCount(0);
+  await expect(page.getByText(/应用本体未回到原址/)).toHaveCount(0);
+
+  await page.getByRole("button", { name: "返回应用列表" }).click();
   // 本体未删成功 → Safari 仍在列表（不能因删了缓存就误藏未卸载的应用）。
   await expect(page.getByRole("button", { name: /Safari/ })).toBeVisible();
 });
