@@ -348,7 +348,7 @@ fn gen_run_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::{CleanedItem, SafetyLevel, CATEGORY_ANALYZER_SELECTION};
+    use crate::models::{CleanedItem, SafetyLevel, CATEGORY_ANALYZER_SELECTION, CATEGORY_APP_BUNDLE};
     use tempfile::tempdir;
 
     fn item(path: &str, size: u64, category: &str) -> ScanItem {
@@ -969,6 +969,68 @@ mod tests {
         assert_ne!(
             entry.freed, sum,
             "项集不一致时守恒必然破——各面的记账调用点要传与删除同一批项"
+        );
+    }
+
+    /// 卸载部分成功：本体删失败、残留删成功时，本体分类**缺席**就是「本体没被删掉」的可读证据。
+    ///
+    /// 这条存在的理由是 History 行刻意不含任何路径，各行全靠分类构成承载「这次删了什么」。
+    /// 没有这个锚点，一条 `uninstall · 释放 100 MB · 3 项` 会被读成「这个应用被卸载了」，
+    /// 而放回它只会放回残留——用户对磁盘现状形成错误信念。故本体分类必须三面同名（R9），
+    /// 读取侧才能用一个锚点判断。
+    #[test]
+    fn failed_bundle_leaves_its_category_absent_from_the_entry() {
+        let bundle = item("/Applications/Foo.app", 900, CATEGORY_APP_BUNDLE);
+        let cache = item("/Users/x/Library/Caches/foo", 100, "应用残留 (Caches)");
+        let items: Vec<&ScanItem> = vec![&bundle, &cache];
+
+        let mut report = CleanReport::default();
+        // 本体被占用删失败（用户正在运行它 / 权限不足）。
+        report.add(CleanedItem {
+            path: bundle.path.clone(),
+            size: 900,
+            success: false,
+            error: Some("资源被占用".into()),
+            trashed_to: None,
+            trashed_ino: None,
+        });
+        report.add(CleanedItem {
+            path: cache.path.clone(),
+            size: 100,
+            success: true,
+            error: None,
+            trashed_to: None,
+            trashed_ino: None,
+        });
+
+        let entry = HistoryEntry::from_report(HistoryCommand::Uninstall, &items, &report);
+
+        assert!(
+            entry.categories.iter().all(|c| c.name != CATEGORY_APP_BUNDLE),
+            "本体删除失败时它的分类必须缺席，否则界面会把这行读成「应用已卸载」"
+        );
+        assert!(
+            !entry.deleted_paths.contains(&bundle.path),
+            "失败的本体不进成功路径列表"
+        );
+        assert_eq!(entry.count, 1, "只有残留成功");
+
+        // 反向：本体也成功时分类必须在场，否则上面那条断言会退化成「永远为真」。
+        let mut ok = CleanReport::default();
+        for it in [&bundle, &cache] {
+            ok.add(CleanedItem {
+                path: it.path.clone(),
+                size: it.size,
+                success: true,
+                error: None,
+                trashed_to: None,
+                trashed_ino: None,
+            });
+        }
+        let ok_entry = HistoryEntry::from_report(HistoryCommand::Uninstall, &items, &ok);
+        assert!(
+            ok_entry.categories.iter().any(|c| c.name == CATEGORY_APP_BUNDLE),
+            "本体成功时分类必须在场——否则缺席就不再是可读的证据"
         );
     }
 }
