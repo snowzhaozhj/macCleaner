@@ -180,7 +180,10 @@ fn skip_reason(status: RestoreStatus) -> &'static str {
         // 曾与下一支合并打印「废纸篓中已无此项」——技术上为真（落点确实没了），语义上误导：
         // 这一项其实已经回到原处了。inode 比对证明了这一点，故如实说。
         RestoreStatus::AlreadyAtOriginal => "已放回原处",
-        RestoreStatus::SkippedTrashMissing => "废纸篓中已无此项",
+        // 说出后果而不止于物理事实。这句话的严重性随内容类型变化：对缓存无所谓（本来要重建），
+        // 对分析器删掉的一份视频就是永久数据丢失通告。落点没了之后 Finder 也救不了，
+        // 故不能让措辞暗示还有别的手动路径。
+        RestoreStatus::SkippedTrashMissing => "废纸篓中已无此项，无法再放回",
         RestoreStatus::Restored | RestoreStatus::Failed => "未跳过",
     }
 }

@@ -129,43 +129,51 @@ test("AE6/R2 空账本呈现空状态，不呈现为错误", async ({ page }) =>
   await expect(page.locator(".row")).toHaveCount(0);
 });
 
-test("AE13/R2 空状态与列表头声明覆盖范围，不作会被卸载/分析器删除证伪的承诺", async ({ page }) => {
+test("R12/R13 空状态与列表头声明覆盖范围，不作会被三类落点结果证伪的承诺", async ({ page }) => {
   await installTauriMock(
     page,
     historyHandlers({ list_history: { result: historyListing([]) } }),
   );
   await gotoHistory(page);
 
-  // 该出现的：覆盖范围按**命令类型**划分（clean/purge + GUI 孤儿清理记；卸载与分析器删除不记）。
+  // 该出现的 ①：五类命令全在场。覆盖补齐后没有命令维度的缺口了，故声明要正面列举而非列举例外。
+  // 这里硬编码五个类型只验**渲染**；真正的漂移门禁在 core 侧对 `HistoryCommand::ALL` 的集合
+  // 断言（`coverage_note_covers_every_command_type_and_promises_nothing_universal`）——
+  // 新增变体而忘了改文案时那一条会红，e2e 只保证文案确实进了页面。
   const scope = page.locator(".scope");
-  await expect(scope).toContainText("clean");
-  await expect(scope).toContainText("purge");
-  // 孤儿残留必须在**包含**侧：list_from_ledger 不按 command 过滤，跑一次 GUI 孤儿清理这里就会
-  // 出现 orphans 行——漏掉它等于让列表自己证伪列表头。
-  await expect(scope).toContainText("孤儿残留");
-  await expect(scope).toContainText("卸载残留");
-  await expect(scope).toContainText("分析器");
-  await expect(scope).toContainText("不写入账本");
+  for (const label of ["clean", "purge", "orphans", "uninstall", "analyze"]) {
+    await expect(scope).toContainText(label);
+  }
+  // 该出现的 ②：记录 ≠ 能放回。这是本轮唯一剩下的真实边界——永久删除与落点未捕获的项都
+  // 记了账却无法自动放回。少了这句，五类全记账的声明本身就成了「所有清理都能撤销」的暗示。
+  await expect(scope).toContainText("记录不等于能放回");
+  await expect(scope).toContainText("废纸篓");
 
-  // 空状态是第二个说谎点，必须自带断言：它同样要给出覆盖矩阵，而非只说「都会记录」。
+  // 空状态是第二个说谎点，必须自带断言：同一份矩阵 + 主声明装不下的三件事。
   const empty = page.locator(".empty");
-  await expect(empty).toContainText("不写入账本");
-  await expect(empty).toContainText("卸载残留");
-  await expect(empty).toContainText("孤儿残留");
+  for (const label of ["clean", "purge", "orphans", "uninstall", "analyze"]) {
+    await expect(empty).toContainText(label);
+  }
+  await expect(empty).toContainText("本体"); // 卸载的按面语义差异
+  await expect(empty).toContainText("从不删除"); // analyze 类型的来源不是同名子命令
+  await expect(empty).toContainText("整份删除"); // 账本记什么、用户唯一的补救手段
 
-  // **不该出现的反义表述**。三类反转各压一条：
-  // ① 笼统承诺——会被任何用过卸载/分析器删除的用户证伪。
-  // ② 按**界面**划分——本轮之后 TUI 的 clean/purge 已写账本，说「终端界面的删除不写入账本」
-  //    是反过来的谎。只断言「含某词」挡不住这种反转：旧断言查 `.scope` 含「终端界面」，
-  //    而新文案把它列在**包含**侧，那条断言会照旧通过而语义已彻底反转。
+  // **不该出现的反义表述**。三组反转各压一条：
+  // ① 笼统承诺——会被永久删除与落点未捕获这两类当场证伪。
+  // ② 补齐前的缺口表述——「不写入账本」「不会出现在这里」现在是谎言。这一组是本轮新加的：
+  //    旧断言查的是 `.scope` **含**「卸载残留」「分析器」，而新文案照样含这两个概念（只不过
+  //    在包含侧），所以旧断言对这次反转完全无感——只断言「含某词」挡不住一句反转的话。
+  // ③ 按**界面**划分——三面同类命令的记账行为一致，说某一面的删除不写入账本是反过来的谎。
   const body = page.locator(".shell-route");
   await expect(body).not.toContainText("所有清理");
   await expect(body).not.toContainText("每次清理都会");
+  await expect(body).not.toContainText("不写入账本");
+  await expect(body).not.toContainText("不会出现在这里");
   await expect(body).not.toContainText("终端界面（TUI）里的删除不写入账本");
   await expect(body).not.toContainText("只记录命令行与桌面端");
 });
 
-test("AE7/R4 账本有坏行时如实告知跳过几行，其余记录正常显示", async ({ page }) => {
+test("KTD8 坏行告知跳过几行，且不把版本偏斜断定为损坏", async ({ page }) => {
   await installTauriMock(
     page,
     historyHandlers({
@@ -174,7 +182,11 @@ test("AE7/R4 账本有坏行时如实告知跳过几行，其余记录正常显�
   );
   await gotoHistory(page);
 
-  await expect(page.locator(".warn")).toContainText("2 行无法解析");
+  const warn = page.locator(".warn");
+  await expect(warn).toContainText("2 行无法解析");
+  // 混装旧命令行与新桌面端时，跳过的行往往是**完好的**新类型记录。一口断定为损坏是误诊，
+  // 而用户被这条噪声训练成忽略它之后，真损坏就没有信号了。
+  await expect(warn).toContainText("更新版本");
   // 不是"因为有坏行就整本丢掉"：其余记录照常。
   await expect(page.locator(".row")).toHaveCount(3);
 });
@@ -839,8 +851,17 @@ test("R11 界面任何位置不暗示永久删除可撤销", async ({ page }) =>
   await expandRow(page, 1);
 
   const body = page.locator(".shell-route");
-  // 「永久删除」这个词若出现，必须不是与「可撤销/可恢复」同句；最稳的断言是它压根不出现。
-  await expect(body).not.toContainText("永久删除");
+  // 「永久删除」这个词现在**必须**出现——R13 要求区分三类落点结果，而永久删除是其中一类，
+  // 沉默会让「记录不等于能放回」少掉最重的那一档。所以旧判据「压根不出现这个词」已不可用，
+  // 升级为语义约束：出现即须与「不可恢复」同句，且绝不与「可放回」同句。
+  //
+  // 这条约束抓住过一个真实缺陷：第一版文案把「永久删除」与「落点未捕获」并档写成
+  // 「都只能在废纸篓里手动处理」——而永久删除的项根本不在废纸篓，那是在暗示它可以捞回来。
+  const scopeText = (await page.locator(".scope").textContent()) ?? "";
+  expect(scopeText).toContain("永久删除");
+  expect(scopeText).toMatch(/永久删除[^。]*不可恢复/);
+  expect(scopeText).not.toMatch(/永久删除[^。]*(可自动放回|可放回|手动放回)/);
+  // 「彻底删除」这类未在产品里定义的强化词仍然一律不得出现。
   await expect(body).not.toContainText("彻底删除");
   // 无落点那行不得承诺放回。
   const noMapRow = page.locator(".row").nth(1);

@@ -9,7 +9,7 @@
 //! - 覆盖声明必须点名两类缺口，不给"所有清理都会记录"这类会被证伪的笼统承诺（R15）。
 
 use crate::app::{App, HistoryView, ProbeState, UndoOutcome};
-use crate::history::{humanize_age, now_unix_secs, LEDGER_COVERAGE_NOTE};
+use crate::history::{humanize_age, now_unix_secs, LEDGER_COVERAGE_NOTE, LEDGER_SCOPE_DETAIL};
 use crate::theme;
 use crate::ui::{chrome, text};
 use humansize::{format_size, DECIMAL};
@@ -219,12 +219,22 @@ fn render_list(f: &mut Frame, area: Rect, view: &HistoryView) {
             )),
             Line::from(""),
             Line::from(Span::styled(
-                "  运行 Clean 或 Purge 清理后，记录会在此累计。",
+                // 不再只提 Clean 与 Purge：五类命令现在全都记账，只列两类会让用过卸载或
+                // 分析器删除的用户以为自己那次不算。这一句独立于覆盖声明常量，是第二个
+                // 说谎点——改常量而漏改它，同一页就会自相矛盾。
+                "  运行任一清理命令后，记录会在此累计。",
                 Style::default().fg(theme::ink_muted()),
             )),
             Line::from(""),
             Line::from(Span::styled(
                 format!("  {LEDGER_COVERAGE_NOTE}"),
+                Style::default().fg(theme::ink_muted()),
+            )),
+            Line::from(""),
+            // 补充说明只在空态给：这里有版面，而列表头没有。内容是主声明装不下、
+            // 但不说就会被证伪的三件事（卸载的按面语义差异、analyze 的来源、账本记什么且可整份删除）。
+            Line::from(Span::styled(
+                format!("  {LEDGER_SCOPE_DETAIL}"),
                 Style::default().fg(theme::ink_muted()),
             )),
         ];
@@ -736,18 +746,33 @@ mod tests {
 
     #[test]
     fn empty_state_renders_coverage_note_not_a_universal_promise() {
-        // AE2 + AE10：空态既要正常（非错误），又要在同一屏给出覆盖声明。
+        // AE2 + AE7：空态既要正常（非错误），又要在同一屏给出**完整**矩阵。
         let app = app_with(vec![], 0, 0);
-        let lines = {
-            // 直接查文案常量与空态是否走同一条分支（屏幕上的中文会被 TestBackend 撑开单元格）。
-            let view = app.history.as_ref().unwrap();
-            assert_eq!(view.len(), 0);
-            crate::history::LEDGER_COVERAGE_NOTE
-        };
-        assert!(lines.contains("卸载"), "覆盖声明必须点名卸载：{lines}");
-        // 渲染本身不 panic，且屏幕上出现账本路径（ASCII 可断言）。
+        let view = app.history.as_ref().unwrap();
+        assert_eq!(view.len(), 0);
+
+        // 空态必须同时渲染主声明与补充说明——两者合起来才是完整矩阵。只给主声明会漏掉
+        // 卸载的按面语义差异与「账本记什么、可整份删除」；`ad61804` 那次的教训正是页头与
+        // 空态各说一半。屏幕上的中文会被 TestBackend 撑开单元格，故断言走常量本身，
+        // 屏幕只查它们确实进了这一屏（ASCII 锚点）。
+        let note = crate::history::LEDGER_COVERAGE_NOTE;
+        let detail = crate::history::LEDGER_SCOPE_DETAIL;
+        for cmd in mc_core::history::HistoryCommand::ALL {
+            assert!(
+                note.contains(cmd.label()),
+                "空态的覆盖声明必须覆盖类型 `{}`：{note}",
+                cmd.label()
+            );
+        }
+        assert!(
+            detail.contains("本体") && detail.contains("整份删除"),
+            "补充说明必须给出按面语义差异与唯一的补救手段：{detail}"
+        );
+        // 渲染本身不 panic，且屏幕上出现账本路径与两段文案的 ASCII 锚点。
         let screen = render(100, 24, &app);
         assert!(screen.contains("history.jsonl"), "应标注数据来源路径");
+        assert!(screen.contains("uninstall"), "主声明应真的渲染进这一屏");
+        assert!(screen.contains("analyze"), "补充说明应真的渲染进这一屏");
     }
 
     #[test]

@@ -34,7 +34,14 @@ pub fn run(cli: &Cli) -> Result<()> {
 
     if entries.is_empty() {
         println!("暂无清理记录。");
-        println!("运行 maccleaner clean 或 maccleaner purge 清理后，回收趋势会在此累计。");
+        // 类型列表从 `HistoryCommand::ALL` 生成而不是手写：这句话此前只提 clean 与 purge，
+        // 于是用过卸载或孤儿清理的用户会以为自己那次不算。动态生成让它在下一次新增变体时
+        // 自动跟上，而不是又留下一处需要有人记得改的文案。
+        let types: Vec<&str> = HistoryCommand::ALL.iter().map(|c| c.label()).collect();
+        println!(
+            "运行任一清理后，回收趋势会在此累计（记录这些类型：{}；analyze 来自界面里的分析器删除）。",
+            types.join(" / ")
+        );
         print_skipped_disclosure(skipped);
         return Ok(());
     }
