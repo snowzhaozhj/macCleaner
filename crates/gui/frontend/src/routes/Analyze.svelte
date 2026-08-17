@@ -630,6 +630,12 @@
     if (paths.length === 0) return;
     error = null; // 清空上一轮分析期可能残留的错误横幅
     deletingPath = "";
+    // 清掉上一次删除的放回结论（评审 #3）。它比同样残留的 toast 更必须清：toast 说的是
+    // 「已移废纸篓 N 项」——一件**已经发生**的事，本次删除失败也不改变它的真假；而这句提示
+    // 说的是「这些项能不能放回」——一个关于**当前状态**的结论。本次删除 reject 或零成功项时
+    // 赋值语句根本不会执行（它在 `deleted.length > 0` 分支内），上一次那句「可在历史页放回 N 项」
+    // 就会挂在屏上被读成本次的结论，而本次一项都没删掉。
+    deleteNotice = null;
     setPhase("deleting");
     let deleted: string[] = [];
     let freed = 0;

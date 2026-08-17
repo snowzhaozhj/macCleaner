@@ -36,7 +36,7 @@
  *
  * 判断抽成纯函数以便单测（仓库惯例，见 `bundle-restore.ts` 与 CLI 的 `skip_reason`）。
  */
-import type { CleanReport } from "./ipc";
+import { trashLandingCount, type CleanReport } from "./ipc";
 
 export type AnalyzerDeleteNotice = {
   /** 已记入账本**且**有落点映射 → 可在历史页确定性放回的项数。 */
@@ -46,22 +46,6 @@ export type AnalyzerDeleteNotice = {
   /** 呈现给用户的一句话。 */
   message: string;
 };
-
-/**
- * 一项是否带完整的落点映射。
- *
- * 路径与 inode **必须成对**，缺一即视为未捕获——核心层就是这么定的（inode 用来校验废纸篓里
- * 那个名字仍是当初删的那个文件；macOS 清空废纸篓后会复用名字，仅凭路径会误恢复无关同名文件）。
- * 这里不能只看 `trashed_to`：那会把一个后端明确表示「捕获未完成」的项算成可放回。
- */
-function hasTrashLanding(item: CleanReport["cleaned"][number]): boolean {
-  return (
-    item.trashed_to !== null &&
-    item.trashed_to !== undefined &&
-    item.trashed_ino !== null &&
-    item.trashed_ino !== undefined
-  );
-}
 
 /**
  * 按本次删除的**实际结果**生成提示。
@@ -86,7 +70,9 @@ export function analyzerDeleteNotice(
       message: `这 ${succeeded.length} 项未记入清理历史，历史页无法放回；文件在废纸篓中，可在访达的废纸篓里手动放回。`,
     };
   }
-  const captured = succeeded.filter(hasTrashLanding).length;
+  // 捕获数与卸载路由的撤销入口共用同一个判据（`trashLandingCount` 也只数成功项），
+  // 两处各写一份必然漂移：一处放宽就会出现「说得出可放回、按钮却给不出放回」的自相矛盾。
+  const captured = trashLandingCount(report);
   const uncaptured = succeeded.length - captured;
   if (uncaptured === 0) {
     return {

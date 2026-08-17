@@ -117,6 +117,40 @@ export type CleanReport = {
 };
 
 /**
+ * 一项是否带**完整的**落点映射（`CleanedItem` 的伴生判据）。
+ *
+ * 路径与 inode **必须成对**，缺一即视为未捕获——核心层就是这么定的（inode 用来校验废纸篓里
+ * 那个名字仍是当初删的那个文件；macOS 清空废纸篓后会复用名字，仅凭路径会误恢复无关同名文件）。
+ * 只看 `trashed_to` 会把一个后端明确表示「捕获未完成」的项算成可放回。
+ *
+ * 放在 ipc.ts 而不是某个消费面里：这是**同一条判据**被多处消费（分析器删除的提示文案、卸载
+ * 回执要不要给撤销入口），不是两个形状相似的东西。它曾是 `analyzer-delete-notice.ts` 的私有
+ * 函数，于是卸载路由只好去看 `run_id` 是否为空——那条件放行了「账本有行、却一项落点都没记下」
+ * 这个后端会真实产生的组合，按钮出现、点下去只拿到空恢复报告。判据一处实现是那个洞的根治。
+ */
+export function hasTrashLanding(item: CleanedItem): boolean {
+  return (
+    item.trashed_to !== null &&
+    item.trashed_to !== undefined &&
+    item.trashed_ino !== null &&
+    item.trashed_ino !== undefined
+  );
+}
+
+/**
+ * 一份报告里**删除成功且带完整落点映射**的项数——即「有多少项真的可能从账本放回」的上限。
+ *
+ * 两个条件都必要：失败项从未离开原址（没有放回可谈），未捕获落点的项在废纸篓里但账本没有
+ * 映射（只能手动放回）。`report` 为 null（命令层 reject，连报告都没拿到）时计 0，不编造。
+ *
+ * **它不等于「此刻还能放回」**：账本里的映射对已被清空的废纸篓恒为真，那要另经探测
+ * （`probeRun`）。它只回答一个无需探测即可断言的事实——`=== 0` 时一定放不回来。
+ */
+export function trashLandingCount(report: CleanReport | null): number {
+  return (report?.cleaned ?? []).filter((c) => c.success && hasTrashLanding(c)).length;
+}
+
+/**
  * clean/purge 命令的响应：清理报告 + 本次账本条目 run_id（供回执一键撤销精确命中）。
  * `run_id` 为 null 表示无可撤销目标（无成功项或写账本失败）——前端据此不显示「撤销清理」，
  * 退回「在访达中恢复」手动路径。

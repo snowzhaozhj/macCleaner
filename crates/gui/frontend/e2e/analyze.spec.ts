@@ -584,8 +584,43 @@ test("U7 未记入账本（run_id 为空）：不承诺历史页可放回，指�
   await expect(page.getByRole("button", { name: "撤销清理" })).toHaveCount(0);
 });
 
-test("标记已知 Risky 项：规则证据可见→强制 type-to-confirm，删除携带口令", async ({ page }) => {
-  const target = "/Users/tester/Library/Developer/Xcode/Archives";
+test("评审 #3 删除失败：不残留上一次的放回结论（提示是关于当前状态的结论，toast 只是既成事实）", async ({ page }) => {
+  // 上一次删除成功留下「可在历史页放回 N 项」，本次删除 reject（命令层失败、零成功项）。
+  // 赋值语句在 `deleted.length > 0` 分支里根本不会执行，故这句提示必须在 runDelete 开头就清掉，
+  // 否则它挂在屏上被读成本次的结论——而本次一项都没删掉。
+  await gotoAnalyzeReady(page, {
+    ...defaultHandlers(),
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
+    classify_marked: { result: pathSafety([CACHES, BIG_ZIP]) }, // 两轮都是 Safe，无 type-to-confirm
+    delete_marked: {
+      sequence: [
+        { events: cleanStream([CACHES], 100 * MB), result: cleanResponse([CACHES], 100 * MB) },
+        { error: "删除失败：目标被占用" },
+      ],
+    },
+  });
+
+  // 第一轮：成功，留下指向历史页的提示。
+  await page.getByRole("checkbox", { name: CACHES }).check();
+  await page.getByRole("button", { name: "删除标记" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "删除" }).click();
+  await expect(page.getByTestId("delete-notice")).toContainText("可在「历史」页");
+
+  // 第二轮：命令层 reject。
+  await page.getByRole("checkbox", { name: BIG_ZIP }).check();
+  await page.getByRole("button", { name: "删除标记" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "删除" }).click();
+
+  // 先等错误落地——它证明这一轮确实跑完了，否则「提示消失」可能只是断言跑得比删除快。
+  await expect(page.getByRole("alert")).toContainText("删除失败：目标被占用");
+  // 那句放回结论必须已经消失。
+  await expect(page.getByTestId("delete-notice")).toHaveCount(0);
+  // 而 toast 仍在：它说的是「已移到废纸篓 N 项」——一件已经发生的事，本次失败不改变其真假。
+  // 这条同时是防假绿的锚点：若 toast 已被 6s 计时器收走，提示的缺席就不能证明任何东西。
+  await expect(page.getByText(/已移到废纸篓 · 释放/)).toBeVisible();
+});
+
+test("标记已知 Risky 项：规则证据可见→强制 type-to-confirm，删除携带口令", async ({ page }) => {  const target = "/Users/tester/Library/Developer/Xcode/Archives";
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
     analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },

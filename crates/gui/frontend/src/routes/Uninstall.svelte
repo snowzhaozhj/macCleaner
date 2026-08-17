@@ -19,6 +19,7 @@
     cancelScan,
     openTrash,
     undo,
+    trashLandingCount,
     type AppInfo,
     type CleanReport,
     type RestoreReport,
@@ -223,6 +224,13 @@
     lastRunId = null;
     deletedBundlePath = null;
     rescanError = null;
+    // 撤销态整体归零（评审 #2）：`undoResult` 之外，**在途的 `undoPromise` 也必须清**。
+    // 留着它，`runUndo` 的 `??=` 合并就会跨轮次复用——上一次清理的 undo 还在飞，用户回到列表
+    // 删了另一个应用，点本次的「撤销清理」拿到的却是上一次那个 promise（放回的是上一次的项，
+    // 结果还会写进共享回执）。`undoRunId` 归零使下一轮必然重新发 IPC。
+    undoRunId = null;
+    undoResult = null;
+    undoPromise = null;
     const uninstalledPath = selectedApp?.path; // 原始 AppInfo 路径，用于从 apps 列表剔除
     const targetBundle = bundlePath; // 本体 canonical 路径（按分类锚点定位，见上）
     setPhase("deleting");
@@ -242,7 +250,6 @@
     if (report) {
       lastReport = report;
       lastRunId = runId;
-      undoResult = null; // 新一次删除：清掉上次撤销缓存，使本次撤销重新可发 IPC。
       // 仅当 app 本体确被删除才认定「这个应用被卸载了」（R18/AE9）：用户可能取消勾选本体只删
       // 残留、或本体删除失败（占用/权限）——那时应用仍在装，既不该从列表剔除，撤销回执也不该
       // 谈本体回位（correctness/adversarial/reliability 共识）。
@@ -264,17 +271,32 @@
     void openTrash();
   }
 
-  // ---- 撤销（R20/R22/KTD7）：与孤儿清理回执同形，仅当本次写出账本条目（run_id 非空）时可用。----
-  // 至多发一次 IPC——undoPromise 合并并发、undoResult 缓存有实际放回的结果（逐字照 Orphans）。
+  // ---- 撤销（R20/R22/KTD7）：与孤儿清理回执同形，仅当本次写出账本条目**且至少有一项落点映射**时可用。----
+  // 至多发一次 IPC——undoPromise 合并并发、undoResult 缓存有实际放回的结果。
+  //
+  // 三者一律**按 run_id 绑定**（评审 #2）。这是 History 页那套「代次」纪律在本页的形态：
+  // 晚发出的必须压过早发出的，早发出的响应不得写进晚一轮的状态。少了这条绑定，
+  // 「A 的 undo 在飞 → 离开回执 → 清理 B → 点 B 的撤销」会让 B 拿到 A 的 promise 与 A 的结果。
+  let undoRunId: string | null = null;
   let undoResult: RestoreReport | null = null;
   let undoPromise: Promise<RestoreReport> | null = null;
 
   function runUndo(): Promise<RestoreReport> {
     const id = lastRunId;
     if (!id) return Promise.resolve({ outcomes: [], dry_run: false });
+    // 在途/缓存只在**同一 run_id** 上复用。锚点已换（新一轮清理）却沿用旧句柄，就是把上一次
+    // 清理的放回当成本次的——doUninstall 已归零，这里再守一道：撤销是破坏性动作，不靠单点。
+    if (undoRunId !== id) {
+      undoRunId = id;
+      undoResult = null;
+      undoPromise = null;
+    }
     if (undoResult) return Promise.resolve(undoResult);
     undoPromise ??= undo(id)
       .then((r) => {
+        // 迟到响应门禁：发起时的 id 已不是当前锚点（用户期间又删了一次）→ 结果只回给当初的
+        // 调用方，绝不写进共享的 undoResult、也不触发重扫（那会用旧一轮的事实覆盖新一轮的列表）。
+        if (lastRunId !== id) return r;
         if (r.outcomes.length > 0) {
           undoResult = r;
           // 放回动过磁盘 → 重扫，让列表以磁盘为准（下）。
@@ -283,7 +305,9 @@
         return r;
       })
       .finally(() => {
-        undoPromise = null;
+        // 只清**自己那一轮**的在途句柄：期间若已开始新一轮，undoPromise 里躺着的是新一轮的
+        // promise，无条件置 null 会把它丢掉、使那一轮的合并失效（并发点两次即发两次 IPC）。
+        if (undoRunId === id) undoPromise = null;
       });
     return undoPromise;
   }
@@ -309,8 +333,42 @@
     }
   }
 
+  /**
+   * 本次成功项中带**完整落点映射**（`trashed_to` + `trashed_ino` 成对）的项数。
+   * 判据与分析器提示共用 `trashLandingCount`（ipc.ts），不在本文件重写一份。
+   */
+  const landedCount = $derived(trashLandingCount(lastReport));
+
+  /**
+   * 撤销入口的条件：**有账本行 且 至少一项有落点映射**（评审 #1）。
+   *
+   * 「记录 ≠ 能放回」是本轮的核心语义：`record_run_at` 在一项落点都没捕获到时照样写成功并
+   * 回一个 `run_id`（后端 `pick_new_trash_entry` 在差集歧义、读不到废纸篓、stat 失败时诚实返回
+   * None）。只看 `run_id` 就会给出一个必然拿到空恢复报告的「撤销清理」按钮——那是拿一个假的
+   * 恢复承诺换取界面上的对称。与分析器路径（提示按落点实际结果限定措辞）这才对齐。
+   *
+   * 注意判据是「至少一项」而非「全部」：部分未捕获时那个按钮仍然真能放回捕获到的那些项，
+   * 一刀切隐藏会把一条真实可用的恢复路径也拿走（回执随后会逐项列出跳过/失败）。
+   */
   const undoAction = $derived<(() => Promise<RestoreReport>) | null>(
-    lastRunId ? runUndo : null,
+    lastRunId !== null && landedCount > 0 ? runUndo : null,
+  );
+
+  /**
+   * 撤销入口消失时的**出路说明**：账本记了这一行，却一项落点都没记下。
+   *
+   * 按钮没了，用户仍需知道东西在哪、怎么拿回来——回执自带的「文件在废纸篓中可恢复 · 在访达中
+   * 恢复」是那条出路，这句话补的是「为什么没有一键撤销」。措辞只陈述事实，不承诺能放回。
+   *
+   * 只覆盖「有账本行」这一支：`run_id` 为空时账本里根本没有这一行，说「账本没记下落点」是把
+   * 用户引向一个不存在的记录，那种情形维持回执的通用文案（R5 的既有行为）。
+   * `success_count > 0` 是必要前提——没有成功项就没有东西在废纸篓里，不能说「已移入废纸篓」。
+   */
+  const noLandingNote = $derived(
+    phase === "done" &&
+      lastRunId !== null &&
+      (lastReport?.success_count ?? 0) > 0 &&
+      landedCount === 0,
   );
 
   /**
@@ -360,6 +418,13 @@
           {onUndone}
           {undoNote}
         />
+        {#if noLandingNote}
+          <!-- 没有一键撤销时的出路说明：只说事实（在废纸篓、账本没有落点、只能手动放回），
+               不承诺放回。上方回执的「在访达中恢复」就是那条手动路径。 -->
+          <p class="note" data-testid="uninstall-no-landing-note">
+            这次清理已记入历史，但未能记下这些项在废纸篓中的落点，因此无法一键放回；请在访达的废纸篓里手动放回。
+          </p>
+        {/if}
         {#if rescanError}
           <!-- 撤销放回了应用但重扫失败：列表可能仍在藏着一个已回到磁盘的应用，如实说而不静默。 -->
           <p class="error" role="alert">

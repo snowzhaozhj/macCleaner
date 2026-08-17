@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { installTauriMock, lastCall, callsFor } from "./support/tauri-mock";
+import { installTauriMock, lastCall, callsFor, releaseDeferred } from "./support/tauri-mock";
 import {
   defaultHandlers,
   appInfo,
@@ -253,6 +253,142 @@ test("R5 run_id 为空：无可撤销目标时不渲染撤销入口，只留访�
   await expect(page.locator(".slot-summary").getByRole("button", { name: /撤销清理/ })).toHaveCount(0);
   await expect(page.locator(".slot-summary")).toContainText("文件在废纸篓中可恢复");
   expect(await callsFor(page, "undo")).toEqual([]);
+});
+
+// ---- 「记录 ≠ 能放回」：账本行存在但落点未捕获（评审 #1 / R13）----
+//
+// 后端 `pick_new_trash_entry` 在差集歧义（并发进程同时往废纸篓丢东西）、读不到 `~/.Trash`、
+// stat 落点失败三种情形下诚实返回 None，而 `record_run_at` 照样写成功并回一个 `run_id`。
+// 于是「账本有这一行、却一项落点都没记下」是后端会真实产生的组合：项已在废纸篓，账本里
+// 没有映射可命中。只看 `run_id` 的撤销入口在这里会给出一个必然拿到空恢复报告的按钮。
+//
+// 两条成对：全未捕获必须**收掉**按钮，部分未捕获必须**保留**按钮——否则「一刀切隐藏」
+// 同样能让第一条变绿，而那会把一条真实可用的恢复路径也拿走。
+
+test("R13 账本有行、却一项落点都没记下：不给撤销入口，如实说明只能手动放回", async ({ page }) => {
+  const items = leftoversFor(SAFARI, { safeLeftover: 50 * MB });
+  const paths = [SAFARI.path, `~/Library/Caches/${SAFARI.bundle_id}`];
+  await installTauriMock(page, {
+    ...uninstallHandlers([SAFARI]),
+    resolve_leftovers: { result: scanResult(items) },
+    uninstall: {
+      events: cleanStream(paths, 350 * MB),
+      // 记账成功（run_id 非空），但两项落点都没捕获到。
+      result: cleanResponse(paths, 175 * MB, { runId: "uninstall-run-1", noLanding: paths }),
+    },
+  });
+  await gotoUninstall(page);
+  await page.getByRole("button", { name: /Safari/ }).click();
+  await page.getByRole("button", { name: /移入废纸篓/ }).click();
+
+  const summary = page.locator(".slot-summary");
+  await expect(summary.getByText(/已释放/)).toBeVisible();
+  // 有 run_id ≠ 能放回：撤销入口必须消失，而不是显示一个点下去只拿到空报告的按钮。
+  await expect(summary.getByRole("button", { name: /撤销清理/ })).toHaveCount(0);
+  // 按钮消失不等于没有出路：访达手动放回仍在，且多一句「为什么没有一键撤销」。
+  await expect(summary).toContainText("文件在废纸篓中可恢复");
+  await expect(summary.getByRole("button", { name: "在访达中恢复" })).toBeVisible();
+  const note = page.getByTestId("uninstall-no-landing-note");
+  await expect(note).toContainText("未能记下");
+  await expect(note).toContainText("手动放回");
+  // 极性锚点：这句话不得反过来承诺能放回，也不得声称文件已被永久删除（GUI 恒走废纸篓）。
+  await expect(note).not.toContainText("可一键放回");
+  await expect(note).not.toContainText("永久删除");
+  // 全程不得发出 undo（没有可命中的映射，发了只是空转并让用户以为放回过）。
+  expect(await callsFor(page, "undo")).toEqual([]);
+});
+
+test("部分未捕获落点：撤销入口保留（仍能放回捕获到的那些项），且不出现「未记下落点」那句话", async ({ page }) => {
+  const items = leftoversFor(SAFARI, { safeLeftover: 50 * MB });
+  const cachePath = `~/Library/Caches/${SAFARI.bundle_id}`;
+  const paths = [SAFARI.path, cachePath];
+  await installTauriMock(page, {
+    ...uninstallHandlers([SAFARI, NOTES]),
+    resolve_leftovers: { result: scanResult(items) },
+    uninstall: {
+      events: cleanStream(paths, 350 * MB),
+      // 本体捕获到落点，缓存那项没捕获到 → 撤销能放回本体，界面不该把它一并藏掉。
+      result: cleanResponse(paths, 175 * MB, { runId: "uninstall-run-1", noLanding: [cachePath] }),
+    },
+    undo: { result: restoreReport({ restored: [SAFARI.path] }) },
+  });
+  await gotoUninstall(page);
+  await page.getByRole("button", { name: /Safari/ }).click();
+  await page.getByRole("button", { name: /移入废纸篓/ }).click();
+
+  const summary = page.locator(".slot-summary");
+  await expect(page.getByTestId("uninstall-no-landing-note")).toHaveCount(0);
+  await summary.getByRole("button", { name: /撤销清理/ }).click();
+  expect((await lastCall(page, "undo"))?.args.runId).toBe("uninstall-run-1");
+  await expect(summary).toContainText("已放回 1 项");
+  await expect(summary).toContainText("应用本体已回到原址");
+});
+
+test("评审 #2 撤销按 run_id 隔离：上一轮在途的 undo 不得被本轮复用，其迟到结果不得写进本轮回执", async ({ page }) => {
+  // 竞态形状：A 的 undo IPC 在飞 → 离开回执 → 清理 B → 点 B 的「撤销清理」。
+  // 缺少 run_id 绑定时 `undoPromise ??=` 会把 A 的 promise 交给 B（B 根本不发 IPC），
+  // A 返回后还会把 A 的结果写进共享回执并触发 A 那一轮的重扫。
+  const safariPaths = [SAFARI.path, `~/Library/Caches/${SAFARI.bundle_id}`];
+  const notesPaths = [NOTES.path];
+  await installTauriMock(page, {
+    ...defaultHandlers(),
+    // 非 sequence：进入 tab 一次 + 撤销成功后重扫，次数本身由下面显式断言。
+    scan_uninstall: { result: [SAFARI, NOTES] },
+    resolve_leftovers: {
+      sequence: [
+        { result: scanResult(leftoversFor(SAFARI, { safeLeftover: 50 * MB })) },
+        { result: scanResult(leftoversFor(NOTES)) },
+      ],
+    },
+    uninstall: {
+      sequence: [
+        {
+          events: cleanStream(safariPaths, 350 * MB),
+          result: cleanResponse(safariPaths, 175 * MB, { runId: "uninstall-run-1" }),
+        },
+        {
+          events: cleanStream(notesPaths, 80 * MB),
+          result: cleanResponse(notesPaths, 80 * MB, { runId: "uninstall-run-2" }),
+        },
+      ],
+    },
+    undo: {
+      sequence: [
+        // A 的撤销悬在半空（deferred），用户在它返回前就开始了下一轮清理。
+        { deferred: "undo-safari", result: restoreReport({ restored: safariPaths }) }, // 2 项
+        { result: restoreReport({ restored: notesPaths }) }, // 1 项
+      ],
+    },
+  });
+  await gotoUninstall(page);
+
+  // 第一轮：卸载 Safari 并点撤销，让它停在在途状态。
+  await page.getByRole("button", { name: /Safari/ }).click();
+  await page.getByRole("button", { name: /移入废纸篓/ }).click();
+  const summary = page.locator(".slot-summary");
+  await summary.getByRole("button", { name: /撤销清理/ }).click();
+  await expect(summary.getByRole("button", { name: "撤销中…" })).toBeVisible();
+
+  // 第二轮：离开回执，卸载 Notes，再点本轮的撤销。
+  await page.getByRole("button", { name: "返回应用列表" }).click();
+  await page.getByRole("button", { name: /Notes/ }).click();
+  await page.getByRole("button", { name: /移入废纸篓/ }).click();
+  await summary.getByRole("button", { name: /撤销清理/ }).click();
+
+  // 本轮必须发出**属于本轮 run_id** 的 undo；复用上一轮 promise 时这里只会有一条调用。
+  await expect
+    .poll(async () => (await callsFor(page, "undo")).map((c) => c.args.runId))
+    .toEqual(["uninstall-run-1", "uninstall-run-2"]);
+  await expect(summary).toContainText("已放回 1 项");
+
+  // 释放 A 的迟到响应。await 一次往返即保证它的 continuation（微任务）已跑完。
+  await releaseDeferred(page, "undo-safari");
+  expect((await callsFor(page, "undo")).length).toBe(2);
+  // A 的 2 项结果绝不能覆盖本轮回执的 1 项。
+  await expect(summary).toContainText("已放回 1 项");
+  await expect(summary).not.toContainText("已放回 2 项");
+  // 也不得触发 A 那一轮的重扫：只有本轮撤销那一次（外加进入 tab 那一次）。
+  expect((await callsFor(page, "scan_uninstall")).length).toBe(2);
 });
 
 test("AE10/R22 撤销成功：以 run_id 调 undo，随后**重扫**应用，被放回的应用重回列表", async ({ page }) => {
