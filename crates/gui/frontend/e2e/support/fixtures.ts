@@ -106,14 +106,34 @@ export function cleanStream(paths: string[], freed: number, deleted?: string[]):
   return events;
 }
 
-export function cleanReport(paths: string[], sizePer: number, opts: { fail?: string[] } = {}): CleanReport {
+/**
+ * 一份清理报告。
+ *
+ * 成功项**默认带废纸篓落点映射**（`trashed_to` + `trashed_ino` 成对），因为真实后端在移
+ * 废纸篓成功且捕获成功时就是这样——默认值必须是常态，否则每个既有 spec 都在无意中测一条
+ * 边缘路径。`noLanding` 显式列出「删成功但落点未捕获」的项（并发进程往废纸篓丢东西造成差集
+ * 歧义、读不到 `~/.Trash`、stat 失败），分析器删除的提示要按这批项的多少改变措辞（R13）。
+ */
+export function cleanReport(
+  paths: string[],
+  sizePer: number,
+  opts: { fail?: string[]; noLanding?: string[] } = {},
+): CleanReport {
   const fail = new Set(opts.fail ?? []);
-  const cleaned = paths.map((p) => ({
-    path: p,
-    size: sizePer,
-    success: !fail.has(p),
-    error: fail.has(p) ? "权限不足" : null,
-  }));
+  const noLanding = new Set(opts.noLanding ?? []);
+  const cleaned = paths.map((p) => {
+    const success = !fail.has(p);
+    // 落点与 inode 必须成对：缺一即视为未捕获（核心层语义），故夹具也只能成对给。
+    const landed = success && !noLanding.has(p);
+    return {
+      path: p,
+      size: sizePer,
+      success,
+      error: success ? null : "权限不足",
+      trashed_to: landed ? `/Trash/${p}` : null,
+      trashed_ino: landed ? 4242 : null,
+    };
+  });
   const success = cleaned.filter((c) => c.success);
   return {
     cleaned,
@@ -130,10 +150,10 @@ export function cleanReport(paths: string[], sizePer: number, opts: { fail?: str
 export function cleanResponse(
   paths: string[],
   sizePer: number,
-  opts: { fail?: string[]; runId?: string | null } = {},
+  opts: { fail?: string[]; noLanding?: string[]; runId?: string | null } = {},
 ): CleanResponse {
   return {
-    report: cleanReport(paths, sizePer, { fail: opts.fail }),
+    report: cleanReport(paths, sizePer, { fail: opts.fail, noLanding: opts.noLanding }),
     run_id: "runId" in opts ? (opts.runId ?? null) : "run-e2e-1",
   };
 }
@@ -451,7 +471,9 @@ export function defaultHandlers(): Handlers {
     attribute_nodes: { result: [] as NodeAttribution[] },
     // 大文件清单默认空：区块惰性加载（展开才调），默认值只为避免未注册 reject。
     large_files: { result: largeFileReport([]) },
-    delete_marked: { events: [], result: cleanReport([], 0) },
+    // delete_marked 与 clean/purge/orphans/uninstall 同形回 CleanResponse（U7/KTD6）。默认
+    // run_id 为 null（无成功项即无账本行），既有 spec 不因多出一句提示而失配。
+    delete_marked: { events: [], result: cleanResponse([], 0, { runId: null }) },
     cancel_scan: { result: null },
     open_trash: { result: null },
     open_fda_settings: { result: null },

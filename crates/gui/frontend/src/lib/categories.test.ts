@@ -2,6 +2,7 @@ import { describe, it, expect } from "vitest";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
+  CATEGORY_ANALYZER_SELECTION,
   CATEGORY_APP_BUNDLE,
   KNOWN_CATEGORIES,
   KNOWN_PURGE_CATEGORIES,
@@ -61,5 +62,33 @@ describe("CATEGORY_APP_BUNDLE 与 core models.rs parity", () => {
     // 先证明确实读到了那行定义：常量被改名/挪走时，正则失配不能表现为"parity 通过"。
     expect(m, "未能在 core/src/models.rs 中定位 CATEGORY_APP_BUNDLE 定义").not.toBeNull();
     expect(CATEGORY_APP_BUNDLE).toBe(m![1]);
+  });
+});
+
+/**
+ * 分析器来源标签的 parity 守卫（U7 / R8 / KTD3）。
+ *
+ * 与本体锚点纳入同一套断言、同一个方向：断言"与后端逐字相等"，而不是"前端自己等于某个
+ * 字面量"——后者只能挡住手滑改前端，挡不住真正的漂移（后端改、前端不改）。
+ *
+ * 这个标签不参与前端的行为分支（分析器回执不提供就地撤销，无需按分类定位某一项），
+ * 故漂移在运行时完全无声：账本里写着一个说法、前端源码里存着另一个说法，两边都不报错。
+ * 镜像常量的全部价值就在这条断言上。
+ */
+describe("CATEGORY_ANALYZER_SELECTION 与 core models.rs parity", () => {
+  it("与 mc_core::models::CATEGORY_ANALYZER_SELECTION 逐字相等", () => {
+    const modelsPath = fileURLToPath(
+      new URL("../../../../core/src/models.rs", import.meta.url),
+    );
+    const models = readFileSync(modelsPath, "utf8");
+    const m = models.match(/CATEGORY_ANALYZER_SELECTION\s*:\s*&str\s*=\s*"([^"]+)"/);
+    expect(m, "未能在 core/src/models.rs 中定位 CATEGORY_ANALYZER_SELECTION 定义").not.toBeNull();
+    expect(CATEGORY_ANALYZER_SELECTION).toBe(m![1]);
+  });
+
+  it("与本体锚点是两个不同的值（同一列里必须能区分卸载与分析器删除）", () => {
+    // 极性对照：两个常量若被误合成同一个字面量，上一条断言仍会绿（它只比对各自的后端定义），
+    // 而账本类型列会把「卸载了一个应用」与「在分析器里手选删除」显示成同一件事。
+    expect(CATEGORY_ANALYZER_SELECTION).not.toBe(CATEGORY_APP_BUNDLE);
   });
 });

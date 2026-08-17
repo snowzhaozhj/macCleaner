@@ -41,3 +41,17 @@ export const KNOWN_PURGE_CATEGORIES = [
  * 下任何结论（说"无法确认"而不是猜）。
  */
 export const CATEGORY_APP_BUNDLE = "应用本体";
+
+/**
+ * 磁盘分析器手选删除项的分类名，镜像 `mc_core::models::CATEGORY_ANALYZER_SELECTION`
+ * （三条分析器删除路径共用：TUI 两条 + GUI 一条，R8/KTD3）。
+ *
+ * 它**陈述来源**（这批路径由用户在磁盘分析器里手选），不陈述性质——那些路径是什么东西，
+ * 是这个标签不知道的事。账本行刻意不含任何路径，各行全靠分类构成承载「这次删了什么」，
+ * 故这个标签是用户回看历史时唯一能读到的来源线索。
+ *
+ * 前端目前不按它做行为分支（分析器删除的回执不提供就地撤销，无需定位某一项），
+ * 镜像在此的作用是**让漂移可被发现**：它与 `CATEGORY_APP_BUNDLE` 一起纳入
+ * `categories.test.ts` 的 parity 断言，后端改了字面量而前端没跟就会红。
+ */
+export const CATEGORY_ANALYZER_SELECTION = "磁盘分析器选中项";

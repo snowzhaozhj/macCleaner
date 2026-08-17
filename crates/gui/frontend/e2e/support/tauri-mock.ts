@@ -21,7 +21,6 @@ import type {
   AnalyzeEvent,
   AnalyzeOutcome,
   AppInfo,
-  CleanReport,
   CleanResponse,
   FdaStatus,
   HistoryListing,
@@ -55,7 +54,9 @@ type CommandResultMap = {
   classify_marked: PathSafety[];
   attribute_nodes: NodeAttribution[];
   large_files: LargeFileReport;
-  delete_marked: CleanReport;
+  // 分析器删除同样回 CleanResponse（U7/KTD6）：run_id 是历史页放回的锚点，但**不用于**
+  // 就地撤销——分析器回执只给一句指向历史页的事实提示（R21）。
+  delete_marked: CleanResponse;
   scan_orphans: ScanResult;
   clean_orphans: CleanResponse;
   check_fda: FdaStatus;
@@ -91,7 +92,7 @@ export type HandlerSpec<Result = unknown, Event = unknown> = {
    * 必须能停在中途。
    */
   events?: Event[];
-  /** invoke resolve 的最终值（如 ScanResult / CleanReport / AnalyzeOutcome / FdaStatus）。 */
+  /** invoke resolve 的最终值（如 ScanResult / CleanResponse / AnalyzeOutcome / FdaStatus）。 */
   result?: Result;
   /** 置位则 invoke reject（Error(message)），模拟命令层失败（区别于流内的 Error 事件）。 */
   error?: string;

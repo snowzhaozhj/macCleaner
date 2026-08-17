@@ -89,8 +89,28 @@ export type ScanResult = {
   skipped_no_permission?: string[];
 };
 
+/**
+ * 一条清理结果。逐字对齐 mc-core `CleanedItem`。
+ *
+ * `trashed_to` / `trashed_ino` 是**落点映射**：移废纸篓且捕获成功时成对存在，否则双双为
+ * null/缺席。捕获会失败——后端在「差集歧义（并发进程同时往废纸篓丢东西）、读不到 `~/.Trash`、
+ * stat 落点失败」三种情形下诚实返回 None（见 `core/src/cleaner.rs` 的 `pick_new_trash_entry`）。
+ * 永久删除恒无落点，但 GUI 无永久删除路径。
+ *
+ * 前端只用它数「有多少项真的能从历史页放回」（R13）：账本的放回引擎以落点路径 + inode 定位
+ * 废纸篓里那个文件，没有映射就一定无法自动放回。**两字段都可选**，兼容不带它们的旧后端 JSON。
+ */
+export type CleanedItem = {
+  path: string;
+  size: number;
+  success: boolean;
+  error: string | null;
+  trashed_to?: string | null;
+  trashed_ino?: number | null;
+};
+
 export type CleanReport = {
-  cleaned: { path: string; size: number; success: boolean; error: string | null }[];
+  cleaned: CleanedItem[];
   total_freed: number;
   success_count: number;
   failure_count: number;
@@ -222,7 +242,11 @@ export function skipLabel(status: RestoreStatus): string {
     case "already_at_original":
       return "已放回原处";
     case "skipped_trash_missing":
-      return "废纸篓中已无此项";
+      // 说出后果而不止于物理事实，且不用「无法**自动**放回」——后者暗示还有手动路径，
+      // 而落点没了之后访达也救不了。这句话的严重性随内容类型变化：对缓存无所谓（本来要
+      // 重建），对分析器删掉的一份视频就是永久数据丢失通告，故按最重的那种写。
+      // 与 Rust 侧孪生（`cli/src/commands/undo.rs` 的 `skip_reason`）逐字对齐。
+      return "废纸篓中已无此项，无法再放回";
     default:
       // 不假称"已安全跳过"：状态无法识别时如实说不知道（对齐 countRestore 的 unknown 口径）。
       return "状态无法识别";
@@ -572,16 +596,24 @@ export function probeRuns(runIds: string[]): Promise<ProbeEntry[]> {
  * 删除 analyze 中标记的路径（恒移废纸篓）。
  * `confirmToken`：含 Risky 项时须传用户输入的确认口令，后端二次校验（防绕过 type-to-confirm）。
  * `confirmedRiskyPaths`：确认框中实际展示为 Risky 的路径；后端拒绝确认后才升级的危险项。
+ *
+ * 返回 `CleanResponse` 而非裸 `CleanReport`（KTD6，与 clean/purge/orphans/uninstall 同形）：
+ * `run_id` 是本次账本条目的锚点，为 null 即「历史页没有这次记录」——无成功项或写账本失败，
+ * 这两种情形共用一个空值是**刻意接受的歧义**（对用户的后果相同：退回废纸篓手动放回）。
+ *
+ * 但**用途与其余四条路径不同**：分析器删除的回执不提供就地撤销，`run_id` 只用来判断提示里
+ * 能不能说「可在历史页放回」。理由见 `analyzer-delete-notice.ts` 与后端 `delete_marked` 的
+ * 文档注释——那是一道缓存一致性闸门，不是 UI 取舍。
  */
 export function deleteMarked(
   paths: string[],
   confirmToken: string,
   confirmedRiskyPaths: string[],
   onEvent: (e: ProgressEvent) => void,
-): Promise<CleanReport> {
+): Promise<CleanResponse> {
   const channel = new Channel<ProgressEvent>();
   channel.onmessage = onEvent;
-  return invoke<CleanReport>("delete_marked", {
+  return invoke<CleanResponse>("delete_marked", {
     paths,
     confirmToken,
     confirmedRiskyPaths,
