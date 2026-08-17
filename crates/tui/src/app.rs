@@ -708,6 +708,11 @@ impl App {
                 }
             }
             if count > 0 {
+                // 空分类的降级文案：分析器项自覆盖补齐轮起带核心层的来源标签
+                // （`delete::analyzer_confirm_items`），故这个分支不再由它触发，保留为防御——
+                // 一个空分类项渲染成空白比渲染成「该项」更差。账本侧不共用这条降级，它有
+                // 自己的中立兜底（`mc_core::models::CATEGORY_UNCATEGORIZED`），因为那里既不能
+                // 产出空名统计项、也不能丢掉它的体积。
                 let parent = if p.category.is_empty() { "该项" } else { p.category.as_str() };
                 let ex = example.unwrap_or("其他分类");
                 out.push(format!(
@@ -1029,6 +1034,9 @@ impl DoneReport {
         // 分类小结：仅统计成功项，保持首次出现顺序。
         let mut categories: Vec<(String, usize, u64)> = Vec::new();
         for item in request.iter().filter(|i| deleted_set.contains(&i.path)) {
+            // 与 `pending_child_warnings` 同款降级，同一个理由：分析器项现在带来源标签，
+            // 这里保留为防御。Done 屏的分类小结与账本的 `categories` 是两套独立投影，
+            // 后者的空分类兜底在 `mc_core::history::HistoryEntry::from_report`。
             let label = if item.category.is_empty() { "待删项" } else { item.category.as_str() };
             if let Some(entry) = categories.iter_mut().find(|(name, _, _)| name == label) {
                 entry.1 += 1;
