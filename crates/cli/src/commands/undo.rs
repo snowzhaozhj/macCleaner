@@ -53,7 +53,7 @@ pub fn run(cli: &Cli, run_id: Option<&str>) -> Result<()> {
     // 故先说清将要放回的是哪一次，再在非 --yes 时确认一次（与卸载、孤儿清理的确认形态一致）。
     // JSON 模式不打印散文也不交互：那是脚本消费方，披露会破坏它的输出契约。
     if run_id.is_none() && !cli.json {
-        print_target_disclosure(entry, skipped);
+        print_target_disclosure(entry, skipped, cli.dry_run);
         if !cli.dry_run && !cli.yes && !confirm_restore()? {
             println!("已取消。");
             return Ok(());
@@ -72,9 +72,9 @@ pub fn run(cli: &Cli, run_id: Option<&str>) -> Result<()> {
 }
 
 /// 披露无参 `undo` 将要放回的是哪一次清理。
-fn print_target_disclosure(entry: &HistoryEntry, skipped: usize) {
+fn print_target_disclosure(entry: &HistoryEntry, skipped: usize, dry_run: bool) {
     let now = super::history::now_unix_secs();
-    for line in target_disclosure_lines(entry, now) {
+    for line in target_disclosure_lines(entry, now, dry_run) {
         println!("{line}");
     }
     super::history::print_skipped_disclosure(skipped);
@@ -85,9 +85,17 @@ fn print_target_disclosure(entry: &HistoryEntry, skipped: usize) {
 /// 说「账本记录 N 项落点」而不是「将放回 N 项」：**能否放回是此刻的物理事实，不是账本字段**
 /// （见 `CONCEPTS.md` 的「确定性放回」）。`restorable` 非空只说明清理当时捕获到了落点，
 /// 对已清空的废纸篓恒为真——说成「将放回」就是拿一个账本字段去承诺一个物理事实。
-fn target_disclosure_lines(entry: &HistoryEntry, now: u64) -> Vec<String> {
+///
+/// `dry_run` 换掉首句的时态：预览不移动任何文件，说「将放回」就是把一次只读探测说成执行。
+/// 这条是跨模型评审发现的——它不是笔误，而是「同一段文案服务两种模式」这个形状必然会漏的地方。
+fn target_disclosure_lines(entry: &HistoryEntry, now: u64, dry_run: bool) -> Vec<String> {
+    let head = if dry_run {
+        "预览这一次清理的放回目标（不会移动任何文件）："
+    } else {
+        "将放回这一次清理："
+    };
     let mut out = vec![
-        "将放回这一次清理：".to_string(),
+        head.to_string(),
         format!(
             "  类型 {} · {} · 账本记录 {} 项落点（实际能放回多少取决于废纸篓现状）",
             entry.command.label(),
@@ -253,7 +261,7 @@ mod tests {
     #[test]
     fn disclosure_names_the_command_type_and_run_id() {
         let entry = entry_for(mc_core::history::HistoryCommand::Uninstall, &[("应用本体", 1)]);
-        let text = target_disclosure_lines(&entry, 1_060).join("\n");
+        let text = target_disclosure_lines(&entry, 1_060, false).join("\n");
 
         assert!(text.contains("uninstall"), "必须说出类型，否则用户不知道打到了哪一次");
         assert!(text.contains("18f3abc-1a2"), "必须给出 run-id：定向撤销唯一的入口");
@@ -269,7 +277,7 @@ mod tests {
     #[test]
     fn disclosure_does_not_promise_a_physical_outcome() {
         let entry = entry_for(mc_core::history::HistoryCommand::Analyze, &[]);
-        let text = target_disclosure_lines(&entry, 1_060).join("\n");
+        let text = target_disclosure_lines(&entry, 1_060, false).join("\n");
 
         assert!(
             text.contains("账本记录") && text.contains("取决于废纸篓现状"),
@@ -283,6 +291,36 @@ mod tests {
             !text.contains("分类构成"),
             "无分类时不该输出空的分类构成行：{text}"
         );
+    }
+
+    /// 预览模式的披露不得用执行时态。
+    ///
+    /// `--dry-run` 只做只读探测、不移动任何文件，而披露是用户看到的第一句话。说「将放回」
+    /// 就是把一次探测说成执行——跨模型评审发现的，它不是笔误而是「同一段文案服务两种模式」
+    /// 这个形状必然会漏的地方。
+    #[test]
+    fn preview_disclosure_does_not_use_the_executing_tense() {
+        let entry = entry_for(mc_core::history::HistoryCommand::Purge, &[("Node.js", 1)]);
+        let preview = target_disclosure_lines(&entry, 1_060, true).join("\n");
+        let real = target_disclosure_lines(&entry, 1_060, false).join("\n");
+
+        assert!(
+            preview.contains("预览") && preview.contains("不会移动任何文件"),
+            "预览必须说清它不动文件：{preview}"
+        );
+        assert!(
+            !preview.starts_with("将放回"),
+            "预览不得用执行时态开头：{preview}"
+        );
+        assert!(
+            real.starts_with("将放回"),
+            "真实执行仍该用执行时态，否则上一条断言会退化成永远为真：{real}"
+        );
+        // 其余信息两种模式都要给——预览的价值正是让用户先看清目标。
+        for text in [&preview, &real] {
+            assert!(text.contains("purge"), "两种模式都要说出类型：{text}");
+            assert!(text.contains("账本记录"), "两种模式都不把账本字段说成物理承诺：{text}");
+        }
     }
 
     /// 坏行披露把「可能来自更新版本」说出来，且无坏行时彻底沉默。
