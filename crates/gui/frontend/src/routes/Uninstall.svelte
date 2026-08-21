@@ -19,11 +19,15 @@
     cancelScan,
     openTrash,
     undo,
-    trashLandingCount,
     type AppInfo,
     type CleanReport,
     type RestoreReport,
   } from "../lib/ipc";
+  import {
+    canUndoFromReceipt,
+    showNoLandingNote,
+    NO_LANDING_NOTE,
+  } from "../lib/undo-availability";
   import {
     computeSegments,
     aggregateByCategory,
@@ -334,41 +338,17 @@
   }
 
   /**
-   * 本次成功项中带**完整落点映射**（`trashed_to` + `trashed_ino` 成对）的项数。
-   * 判据与分析器提示共用 `trashLandingCount`（ipc.ts），不在本文件重写一份。
-   */
-  const landedCount = $derived(trashLandingCount(lastReport));
-
-  /**
-   * 撤销入口的条件：**有账本行 且 至少一项有落点映射**（评审 #1）。
+   * 撤销入口的条件与「没有入口时那句出路说明」都取自 `undo-availability.ts`——四条给撤销按钮
+   * 的路径（clean/purge/orphans/uninstall）共用同一份判据与同一句文案，不在本文件各写一份。
    *
-   * 「记录 ≠ 能放回」是本轮的核心语义：`record_run_at` 在一项落点都没捕获到时照样写成功并
-   * 回一个 `run_id`（后端 `pick_new_trash_entry` 在差集歧义、读不到废纸篓、stat 失败时诚实返回
-   * None）。只看 `run_id` 就会给出一个必然拿到空恢复报告的「撤销清理」按钮——那是拿一个假的
-   * 恢复承诺换取界面上的对称。与分析器路径（提示按落点实际结果限定措辞）这才对齐。
-   *
-   * 注意判据是「至少一项」而非「全部」：部分未捕获时那个按钮仍然真能放回捕获到的那些项，
-   * 一刀切隐藏会把一条真实可用的恢复路径也拿走（回执随后会逐项列出跳过/失败）。
+   * 判据本身与它为何是「至少一项有落点」而非「全部」，见那个模块的文档注释。
    */
   const undoAction = $derived<(() => Promise<RestoreReport>) | null>(
-    lastRunId !== null && landedCount > 0 ? runUndo : null,
+    canUndoFromReceipt(lastRunId, lastReport) ? runUndo : null,
   );
 
-  /**
-   * 撤销入口消失时的**出路说明**：账本记了这一行，却一项落点都没记下。
-   *
-   * 按钮没了，用户仍需知道东西在哪、怎么拿回来——回执自带的「文件在废纸篓中可恢复 · 在访达中
-   * 恢复」是那条出路，这句话补的是「为什么没有一键撤销」。措辞只陈述事实，不承诺能放回。
-   *
-   * 只覆盖「有账本行」这一支：`run_id` 为空时账本里根本没有这一行，说「账本没记下落点」是把
-   * 用户引向一个不存在的记录，那种情形维持回执的通用文案（R5 的既有行为）。
-   * `success_count > 0` 是必要前提——没有成功项就没有东西在废纸篓里，不能说「已移入废纸篓」。
-   */
   const noLandingNote = $derived(
-    phase === "done" &&
-      lastRunId !== null &&
-      (lastReport?.success_count ?? 0) > 0 &&
-      landedCount === 0,
+    showNoLandingNote({ done: phase === "done", runId: lastRunId, report: lastReport }),
   );
 
   /**
@@ -420,10 +400,9 @@
         />
         {#if noLandingNote}
           <!-- 没有一键撤销时的出路说明：只说事实（在废纸篓、账本没有落点、只能手动放回），
-               不承诺放回。上方回执的「在访达中恢复」就是那条手动路径。 -->
-          <p class="note" data-testid="uninstall-no-landing-note">
-            这次清理已记入历史，但未能记下这些项在废纸篓中的落点，因此无法一键放回；请在访达的废纸篓里手动放回。
-          </p>
+               不承诺放回。上方回执的「在访达中恢复」就是那条手动路径。文案共享，见
+               `undo-availability.ts`——四条路径说同一句话，措辞不会各自漂移。 -->
+          <p class="note" data-testid="uninstall-no-landing-note">{NO_LANDING_NOTE}</p>
         {/if}
         {#if rescanError}
           <!-- 撤销放回了应用但重扫失败：列表可能仍在藏着一个已回到磁盘的应用，如实说而不静默。 -->

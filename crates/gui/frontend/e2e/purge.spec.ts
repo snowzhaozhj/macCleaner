@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { installTauriMock, lastCall, callsFor } from "./support/tauri-mock";
+import { installTauriMock, lastCall, callsFor, releaseDeferred } from "./support/tauri-mock";
 import {
   defaultHandlers,
   scanStream,
@@ -306,4 +306,99 @@ test("720×520 最小窗口：三 tab 与 purge 操作可见可点、无横向�
     () => document.documentElement.scrollWidth > document.documentElement.clientWidth,
   );
   expect(overflow).toBe(false);
+});
+
+// ---- 「记录 ≠ 能放回」在 Purge 路径上的护栏（覆盖补齐轮的残留修复，同 Clean）----
+// `record_run_at` 在一项落点都没捕获到时照样写成功并回一个 run_id（后端 `pick_new_trash_entry`
+// 在差集歧义、读不到 `~/.Trash`、stat 落点失败时诚实返回 None），故「有账本行 ≠ 能放回」。
+
+test("R13 账本有行、却一项落点都没记下：回执与吐司都不给撤销入口，如实说明只能手动放回", async ({
+  page,
+}) => {
+  const items = devItems();
+  const paths = items.map((i) => i.path);
+  await installTauriMock(page, {
+    ...purgeScanHandlers(items),
+    purge: {
+      events: cleanStream(paths, 800 * MB),
+      result: cleanResponse(paths, 400 * MB, { runId: "purge-run-1", noLanding: paths }),
+    },
+  });
+  await gotoPurge(page);
+  await page.getByRole("button", { name: "开始扫描" }).click();
+  await page.getByRole("button", { name: /移入废纸篓/ }).click();
+
+  const receipt = page.locator(".slot-summary");
+  await expect(receipt.getByText(/已释放/)).toBeVisible();
+  // 有 run_id ≠ 能放回：两个入口都收掉，而不是给一个必然拿到空恢复报告的按钮。
+  await expect(receipt.getByRole("button", { name: /撤销清理/ })).toHaveCount(0);
+  await expect(page.locator(".toast").getByRole("button", { name: /撤销清理/ })).toHaveCount(0);
+  await expect(receipt.getByRole("button", { name: "在访达中恢复" })).toBeVisible();
+  const note = page.getByTestId("purge-no-landing-note");
+  await expect(note).toContainText("未能记下");
+  await expect(note).toContainText("手动放回");
+  // 极性锚点：不得反过来承诺能放回，也不得声称文件已被永久删除（GUI 恒走废纸篓）。
+  await expect(note).not.toContainText("可一键放回");
+  await expect(note).not.toContainText("永久删除");
+  expect(await callsFor(page, "undo")).toEqual([]);
+});
+
+test("撤销按 run_id 隔离：上一轮在途的 undo 不得被本轮复用，其迟到结果不得写进本轮回执", async ({
+  page,
+}) => {
+  // 竞态形状：第一轮 undo 在飞 → 同一页「再次扫描」→ 又删一次 → 点本轮撤销。缺少 run_id 绑定时
+  // `undoPromise ??=` 会把上一轮的 promise 交给本轮（本轮不发 IPC），上一轮的结果还会盖住本轮回执。
+  const round1 = devItems();
+  const p1 = round1.map((i) => i.path);
+  const round2 = [scanItem(`${FAKE_HOME}/code/api/node_modules`, 100 * MB, { category: "Node.js" })];
+  const p2 = round2.map((i) => i.path);
+  await installTauriMock(page, {
+    ...defaultHandlers(),
+    scan_purge: {
+      sequence: [
+        { events: scanStream(round1), result: scanResult(round1) },
+        { events: scanStream(round2), result: scanResult(round2) },
+      ],
+    },
+    purge: {
+      sequence: [
+        {
+          events: cleanStream(p1, 800 * MB),
+          result: cleanResponse(p1, 400 * MB, { runId: "purge-run-1" }),
+        },
+        {
+          events: cleanStream(p2, 100 * MB),
+          result: cleanResponse(p2, 100 * MB, { runId: "purge-run-2" }),
+        },
+      ],
+    },
+    undo: {
+      sequence: [
+        { deferred: "undo-round-1", result: restoreReport({ restored: p1 }) }, // 2 项
+        { result: restoreReport({ restored: p2 }) }, // 1 项
+      ],
+    },
+  });
+  await gotoPurge(page);
+  await page.getByRole("button", { name: "开始扫描" }).click();
+  await page.getByRole("button", { name: /移入废纸篓/ }).click();
+
+  const receipt = page.locator(".slot-summary");
+  await receipt.getByRole("button", { name: /撤销清理/ }).click();
+  await expect(receipt.getByRole("button", { name: "撤销中…" })).toBeVisible();
+
+  await page.getByRole("button", { name: "再次扫描" }).click();
+  await page.getByRole("button", { name: /移入废纸篓/ }).click();
+  await receipt.getByRole("button", { name: /撤销清理/ }).click();
+
+  // 本轮必须发出属于本轮 run_id 的 undo；复用上一轮 promise 时这里只会有一条调用。
+  await expect
+    .poll(async () => (await callsFor(page, "undo")).map((c) => c.args.runId))
+    .toEqual(["purge-run-1", "purge-run-2"]);
+  await expect(receipt).toContainText("已放回 1 项");
+
+  await releaseDeferred(page, "undo-round-1");
+  expect((await callsFor(page, "undo")).length).toBe(2);
+  await expect(receipt).toContainText("已放回 1 项");
+  await expect(receipt).not.toContainText("已放回 2 项");
 });
