@@ -142,6 +142,11 @@ pub fn run(cli: &Cli) -> Result<()> {
     let reporter = CliReporter;
     let report = Engine::clean(&selected, mode, &reporter)?;
 
+    // 旁路写账本：类型 orphans。桌面端的孤儿清理一直在写，CLI 这条从未接线——同一个引擎
+    // 不该因入口不同给出不同的可反悔性。`selected` 就是交给删除引擎的那一批，故账本行的
+    // 分类和与总量守恒。`--yes` 在上游早已返回（孤儿一律不预选），走到这里必是交互勾选路径。
+    super::history::record(mc_core::history::HistoryCommand::Orphans, &selected, &report);
+
     if report.failure_count > 0 {
         eprintln!("{} 个项目清理失败。", report.failure_count);
     }

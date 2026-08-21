@@ -52,9 +52,9 @@ pub enum Commands {
     },
     /// 查看清理历史（上次清理以来的回收趋势）
     History,
-    /// 从废纸篓放回上次清理的项（撤销上一次 clean/purge）
+    /// 从废纸篓放回某一次清理的项（无参时取最近一条有落点记录的，执行前会先说明是哪一次）
     Undo {
-        /// 指定要撤销的清理记录 run-id（默认取最近一条可恢复的记录）
+        /// 指定要撤销的清理记录 run-id（默认取最近一条可恢复的记录；run-id 见 `maccleaner history`）
         run_id: Option<String>,
     },
     /// 诊断磁盘访问权限（检查 Full Disk Access，只读）

@@ -168,7 +168,7 @@ impl AppResolver {
                     Ok(info) => {
                         found_any = true;
                         reporter.on_event(ProgressEvent::Found {
-                            category: "已安装应用".to_string(),
+                            category: crate::models::CATEGORY_APP_BUNDLE.to_string(),
                             path: info.path,
                             size: info.size,
                             safety: SafetyLevel::Moderate,

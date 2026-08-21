@@ -92,7 +92,7 @@ pub fn run(cli: &Cli) -> Result<()> {
         app.path.clone(),
         app.size,
         SafetyLevel::Safe,
-        "Application".to_string(),
+        mc_core::models::CATEGORY_APP_BUNDLE.to_string(),
     ));
 
     if let Some(ref bundle_id) = app.bundle_id {
@@ -140,6 +140,12 @@ pub fn run(cli: &Cli) -> Result<()> {
     let reporter = CliReporter;
     let report = Engine::clean(&refs, mode, &reporter)?;
 
+    // 旁路写账本：类型 uninstall（不借用 clean 冒充）。位置在 dry-run 早退之后——预览报告
+    // 把项标为成功且累加体积，记账调用错位到预览分支会写出一条从未发生的清理。
+    // 传 `refs` 而不是 `items_to_clean`：交给记账的必须与交给删除引擎的是同一批，否则
+    // `--yes` 的预选筛选会让账本行的分类和小于总量，而两面 History 同时显示这两个数。
+    super::history::record(mc_core::history::HistoryCommand::Uninstall, &refs, &report);
+
     if report.failure_count > 0 {
         eprintln!("{} 个项目清理失败。", report.failure_count);
     }
@@ -175,7 +181,7 @@ mod tests {
     /// 关掉预选的残留项（`Moderate`，对应 Application Support / `WebKit` 这类）。
     fn sample_items() -> Vec<ScanItem> {
         vec![
-            ScanItem::new(PathBuf::from("/Applications/Foo.app"), 100, SafetyLevel::Safe, "Application".into()),
+            ScanItem::new(PathBuf::from("/Applications/Foo.app"), 100, SafetyLevel::Safe, mc_core::models::CATEGORY_APP_BUNDLE.into()),
             ScanItem::new(
                 PathBuf::from("/Users/x/Library/Application Support/Foo"),
                 50,

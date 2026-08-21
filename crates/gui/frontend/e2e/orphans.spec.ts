@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { installTauriMock, lastCall, callsFor } from "./support/tauri-mock";
+import { installTauriMock, lastCall, callsFor, releaseDeferred } from "./support/tauri-mock";
 import {
   defaultHandlers,
   scanResult,
@@ -236,4 +236,108 @@ test("五 tab 导航：孤儿 tab 可见可切，Cmd+K 面板含孤儿导航命�
   await page.getByRole("textbox").fill("孤儿");
   await page.getByText("孤儿残留").last().click();
   await expect(page.getByText("孤儿残留模式")).toBeVisible();
+});
+
+// ---- 「记录 ≠ 能放回」在孤儿清理路径上的护栏（覆盖补齐轮的残留修复，同 Clean/Purge）----
+// `record_run_at` 在一项落点都没捕获到时照样写成功并回一个 run_id（后端 `pick_new_trash_entry`
+// 在差集歧义、读不到 `~/.Trash`、stat 落点失败时诚实返回 None），故「有账本行 ≠ 能放回」。
+
+/** 展开两个分类并勾选全部孤儿候选（初始一律未勾，R2）。 */
+async function selectAllOrphans(page: Page, items: ScanItem[]) {
+  await page.getByRole("button", { name: /应用残留 \(Caches\)/ }).click();
+  await page.getByRole("button", { name: /应用残留 \(Application Support\)/ }).click();
+  for (const it of items) {
+    await page.getByRole("checkbox", { name: it.path }).check();
+  }
+}
+
+test("R13 账本有行、却一项落点都没记下：回执与吐司都不给撤销入口，如实说明只能手动放回", async ({
+  page,
+}) => {
+  const items = orphanItems();
+  const paths = items.map((i) => i.path);
+  await installTauriMock(page, {
+    ...orphanScanHandlers(items),
+    clean_orphans: {
+      events: cleanStream(paths, 200 * MB),
+      result: cleanResponse(paths, 200 * MB, { runId: "orphans-run-1", noLanding: paths }),
+    },
+  });
+  await gotoOrphans(page);
+  await selectAllOrphans(page, items);
+  await page.getByRole("button", { name: /移入废纸篓/ }).click();
+
+  const receipt = page.locator(".slot-summary");
+  await expect(receipt.getByText(/已释放/)).toBeVisible();
+  // 有 run_id ≠ 能放回：两个入口都收掉，而不是给一个必然拿到空恢复报告的按钮。
+  await expect(receipt.getByRole("button", { name: /撤销清理/ })).toHaveCount(0);
+  await expect(page.locator(".toast").getByRole("button", { name: /撤销清理/ })).toHaveCount(0);
+  await expect(receipt.getByRole("button", { name: "在访达中恢复" })).toBeVisible();
+  const note = page.getByTestId("orphans-no-landing-note");
+  await expect(note).toContainText("未能记下");
+  await expect(note).toContainText("手动放回");
+  // 极性锚点：不得反过来承诺能放回，也不得声称文件已被永久删除（GUI 恒走废纸篓）。
+  await expect(note).not.toContainText("可一键放回");
+  await expect(note).not.toContainText("永久删除");
+  expect(await callsFor(page, "undo")).toEqual([]);
+});
+
+test("撤销按 run_id 隔离：上一轮在途的 undo 不得被本轮复用，其迟到结果不得写进本轮回执", async ({
+  page,
+}) => {
+  // 竞态形状：第一轮 undo 在飞 → 同一页「再次扫描」→ 又删一次 → 点本轮撤销。缺少 run_id 绑定时
+  // `undoPromise ??=` 会把上一轮的 promise 交给本轮（本轮不发 IPC），上一轮的结果还会盖住本轮回执。
+  const round1 = orphanItems();
+  const p1 = round1.map((i) => i.path);
+  const round2 = [round1[0]];
+  const p2 = [round1[0].path];
+  await installTauriMock(page, {
+    ...defaultHandlers(),
+    scan_orphans: {
+      sequence: [{ result: scanResult(round1) }, { result: scanResult(round2) }],
+    },
+    clean_orphans: {
+      sequence: [
+        {
+          events: cleanStream(p1, 200 * MB),
+          result: cleanResponse(p1, 100 * MB, { runId: "orphans-run-1" }),
+        },
+        {
+          events: cleanStream(p2, 120 * MB),
+          result: cleanResponse(p2, 120 * MB, { runId: "orphans-run-2" }),
+        },
+      ],
+    },
+    undo: {
+      sequence: [
+        { deferred: "undo-round-1", result: restoreReport({ restored: p1 }) }, // 2 项
+        { result: restoreReport({ restored: p2 }) }, // 1 项
+      ],
+    },
+  });
+  await gotoOrphans(page);
+  await selectAllOrphans(page, round1);
+  await page.getByRole("button", { name: /移入废纸篓/ }).click();
+
+  const receipt = page.locator(".slot-summary");
+  await receipt.getByRole("button", { name: /撤销清理/ }).click();
+  await expect(receipt.getByRole("button", { name: "撤销中…" })).toBeVisible();
+
+  // 第二轮：同一页「再次扫描」→ 只剩一项候选，勾选后再删。
+  await page.getByRole("button", { name: "再次扫描" }).click();
+  await page.getByRole("button", { name: /应用残留 \(Caches\)/ }).click();
+  await page.getByRole("checkbox", { name: p2[0] }).check();
+  await page.getByRole("button", { name: /移入废纸篓/ }).click();
+  await receipt.getByRole("button", { name: /撤销清理/ }).click();
+
+  // 本轮必须发出属于本轮 run_id 的 undo；复用上一轮 promise 时这里只会有一条调用。
+  await expect
+    .poll(async () => (await callsFor(page, "undo")).map((c) => c.args.runId))
+    .toEqual(["orphans-run-1", "orphans-run-2"]);
+  await expect(receipt).toContainText("已放回 1 项");
+
+  await releaseDeferred(page, "undo-round-1");
+  expect((await callsFor(page, "undo")).length).toBe(2);
+  await expect(receipt).toContainText("已放回 1 项");
+  await expect(receipt).not.toContainText("已放回 2 项");
 });

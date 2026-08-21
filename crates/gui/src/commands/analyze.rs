@@ -1,5 +1,9 @@
 //! Analyze 命令：流式增量建磁盘占用树、按标记路径移废纸篓删除。
 //! 复用 `mc_core::analyze_walk` + 上提的 `IncrementalTreeBuilder`，不另建第二套建树（R1）。
+//!
+//! 删除端与 clean/purge/orphans/uninstall 同形：回执 `CleanResponse` + 旁路写账本回传
+//! `run_id`（U7/KTD6）。但**回执形态刻意不同**——分析器删除不提供就地撤销，只给一条指向
+//! 历史页的事实提示，理由见 `delete_marked` 的文档注释（缓存一致性闸门）。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -7,10 +11,13 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use mc_core::engine::Engine;
+use mc_core::history::{self, HistoryCommand};
 use mc_core::large_files::{
     large_files_from_tree, LargeFileReport, DEFAULT_LARGE_FILE_THRESHOLD, MAX_LARGE_FILES,
 };
-use mc_core::models::{CleanReport, DeleteMode, DirNode, SafetyLevel, ScanItem};
+use mc_core::models::{
+    DeleteMode, DirNode, SafetyLevel, ScanItem, CATEGORY_ANALYZER_SELECTION,
+};
 use mc_core::progress::{AnalyzeEntry, AnalyzeEvent, ProgressEvent};
 use mc_core::rules::{attributions_for_paths, deletion_evidence_for_paths, Attribution};
 use mc_core::{analyze_walk_with_skips, IncrementalTreeBuilder};
@@ -18,9 +25,21 @@ use serde::Serialize;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager};
 
-use crate::commands::is_confirmed;
+use crate::commands::{is_confirmed, CleanResponse};
 use crate::reporter::TauriReporter;
 use crate::AppState;
+
+/// 分析器删除写入账本的命令类型。
+///
+/// 提成文件级常量而非在调用点写字面量，与 `orphans.rs` 的 `ORPHANS_LEDGER_COMMAND`、
+/// `uninstall.rs` 的 `UNINSTALL_LEDGER_COMMAND` 同形，理由相同：护栏必须压在**调用点实际
+/// 使用的那个值**上。若测试改为调用一个自己转发 `Analyze` 的包装函数，把调用点改回 `Clean`
+/// 该测试依旧会绿——判据就落在了没有 bug 会去碰的地方（本仓「判据—产物解耦」那条学习的
+/// 同族形态）。
+///
+/// 与 TUI 侧的 `mc_tui::delete::ANALYZER_LEDGER_COMMAND` 是同一个决定的两处落点：GUI 这条
+/// 路径没有 `active_command` 这类可推导来源（`delete_marked` 是唯一入口），故常量即真源。
+const ANALYZER_LEDGER_COMMAND: HistoryCommand = HistoryCommand::Analyze;
 
 /// 每处理 N 个文件向前端推一次进度快照（对齐核心 500 的粒度）。
 const PROGRESS_EVERY: u64 = 500;
@@ -135,13 +154,26 @@ pub fn marked_items<H: std::hash::BuildHasher>(
 
 /// 为已从树中复制出的待删路径补齐安全证据。与树遍历拆开后，GUI 删除入口可先释放
 /// `last_analyze` 锁，再执行规则解析和文件系统 marker 检查。
+///
+/// `category` 取核心层的分析器来源标签（U7/R8/KTD3）：分析器项确实没有规则给的分类，但
+/// 账本行**刻意不含任何路径**，各行全靠分类构成承载「这次删了什么」。留空会让账本落下一条
+/// 无分类无路径的行，用户回看时无法知道那次删掉的是什么。标签在**构造项的源头**给，不在
+/// 账本条目构建处做「空分类 → 标签」的映射：后者会把未来任何 Results 路径的分类缺失一并
+/// 误标成分析器来源，还会造成「界面看到空、账本看到标签」两套事实。
+///
+/// 标签陈述**来源**（这批路径由用户在磁盘分析器里手选），不陈述性质（它们是什么东西是它
+/// 不知道的事）。safety/impact/recovery 的来源**不变**——仍只来自 `deletion_evidence_for_paths`，
+/// 未命中路径 fail-closed 为 `Risky`。**不用** `rules::attributions_for_paths` 回查分类：
+/// 那个结构体的 `safety` 字段未命中时返回 `None` 而非 `Risky`，不是删除链路要的 fail-closed
+/// 通道；让账本管线消费它等于给归因开一条通向删除链路的新入口（KTD4）。
 fn build_marked_items(pairs: Vec<(PathBuf, u64)>) -> Vec<ScanItem> {
     let paths: Vec<PathBuf> = pairs.iter().map(|(path, _)| path.clone()).collect();
     pairs
         .into_iter()
         .zip(deletion_evidence_for_paths(&paths))
         .map(|((path, size), (safety, impact, recovery))| {
-            ScanItem::new(path, size, safety, String::new()).with_evidence(impact, recovery)
+            ScanItem::new(path, size, safety, CATEGORY_ANALYZER_SELECTION.to_string())
+                .with_evidence(impact, recovery)
         })
         .collect()
 }
@@ -411,6 +443,29 @@ pub async fn cancel_analyze(app: AppHandle) -> bool {
 ///
 /// `confirm_token`：与 `clean` 同——若标记项含 Risky（包括未匹配任何规则的路径），须携带
 /// 有效确认口令；`confirmed_risky_paths` 把口令绑定到确认框实际展示过的危险路径。
+///
+/// 删除成功后旁路写账本并回传 `run_id`（R6/KTD6，与 clean/purge/orphans/uninstall 同形）。
+/// 账本记 `HistoryCommand::Analyze`，不借用 `Clean` 冒充：类型只影响展示，故必须如实——
+/// 孤儿清理曾错记为 `Clean`，使 `maccleaner history` 把它显示成 "clean"，那是被当作真 bug
+/// 修过的先例。
+///
+/// **记账严格排在 `authorize_marked_delete` 之后**（R25）：账本绝不能成为第二条授权路径。
+/// 它是删除**完成之后**被记下的事实，不反向影响本次授权，也不进入剪树数据源（剪树只认
+/// `CleaningDone.deleted_paths`）。
+///
+/// # 为什么回传 `run_id` 但前端不提供就地撤销
+///
+/// 这不只是 UI 取舍，它承担的是**后端分析缓存的一致性闸门**职责（R21）。链条是：
+///
+/// 1. 删除候选 = 前端传入的 `paths` ∩ 后端 `last_analyze` 缓存里实际存在的节点；
+/// 2. 删除后后端缓存**不剪枝**（剪一棵百万节点的树代价高，且下一次 analyze 会整体换掉它）；
+/// 3. 唯一的放回入口在历史页，而切到历史 tab 会销毁分析路由、连带丢弃前端那棵已剪的树。
+///
+/// 于是未剪枝的后端缓存只能**放行**候选，不能**产出**候选：它多留的那些已删节点，没有任何
+/// 前端路径会再把它们作为 `paths` 传进来。这条闸门成立的前提是「放回必经历史页、进入即销毁
+/// 前端树」——一旦有人在分析器回执上加一个就地撤销按钮，前端树与后端缓存就会在同一个路由
+/// 里各自演化：树上那个节点已经剪掉了，缓存里它还在，而撤销把文件放回了磁盘。三者互相矛盾，
+/// 用户看到的是一棵少了目录却总量对不上的树。改这里的人会以为自己只在改界面——不是。
 #[tauri::command]
 pub async fn delete_marked(
     app: AppHandle,
@@ -418,7 +473,7 @@ pub async fn delete_marked(
     confirm_token: String,
     confirmed_risky_paths: Vec<PathBuf>,
     on_event: Channel<ProgressEvent>,
-) -> Result<CleanReport, String> {
+) -> Result<CleanResponse, String> {
     let (cancelled, last_analyze) = {
         let state = app.state::<AppState>();
         (state.begin_operation(), state.last_analyze.clone())
@@ -441,7 +496,20 @@ pub async fn delete_marked(
         authorize_marked_delete(&items, &confirm_token, &confirmed_risky_paths)?;
         let refs: Vec<&ScanItem> = items.iter().collect();
         let reporter = TauriReporter::new(on_event, cancelled);
-        Engine::clean(&refs, DeleteMode::Trash, &reporter).map_err(|e| format!("删除失败: {e}"))
+        let report =
+            Engine::clean(&refs, DeleteMode::Trash, &reporter).map_err(|e| format!("删除失败: {e}"))?;
+        // 旁路写账本 + 回传 run_id（无成功项/写失败 → None；写失败只 warn，绝不让删除报错
+        // 或中断，R24）。传的是**同一个 `refs`**——交给记账的项集必须与交给删除引擎的逐字
+        // 同源，否则账本行的「各分类之和」会小于「总释放量」，而三面 History 同时显示这两个
+        // 数（R29）。这条路径不像 CLI 卸载有按预选筛选的中间步骤，故只要不另造一份项集，
+        // 守恒天然成立——注释在此钉住这个前提。
+        let run_id = history::record_run_at(
+            ANALYZER_LEDGER_COMMAND,
+            &refs,
+            &report,
+            &history::default_path(),
+        );
+        Ok(CleanResponse { report, run_id })
     })
     .await
     .map_err(|e| format!("删除线程异常: {e}"))?
@@ -586,6 +654,10 @@ mod tests {
         assert_eq!(items[0].safety, SafetyLevel::Risky, "未命中规则的路径必须保守归为 Risky");
         assert!(!items[0].impact.is_empty(), "未知路径也必须说明删除后果");
         assert!(!items[0].recovery.is_empty(), "未知路径也必须说明恢复方式");
+        assert_eq!(
+            items[0].category, CATEGORY_ANALYZER_SELECTION,
+            "分类必须在构造项的源头就带上来源标签（R8/KTD3），账本行全靠分类构成承载「删了什么」"
+        );
     }
 
     #[test]
@@ -757,5 +829,210 @@ mod tests {
         let items = marked_items(&tree, &marked);
         let paths: HashSet<PathBuf> = items.iter().map(|i| i.path.clone()).collect();
         assert_eq!(paths, marked);
+    }
+
+    // ---- 账本记账（R6/R8/R24/R25/R29，U7）----
+
+    /// 造一条清理结果行。`success` 为真时带废纸篓落点与 inode（撤销锚点的来源）。
+    fn cleaned(item: &ScanItem, success: bool) -> mc_core::models::CleanedItem {
+        mc_core::models::CleanedItem {
+            path: item.path.clone(),
+            size: item.size,
+            success,
+            error: if success { None } else { Some("权限不足".into()) },
+            trashed_to: success.then(|| PathBuf::from("/T").join(item.path.file_name().unwrap())),
+            trashed_ino: success.then_some(42),
+        }
+    }
+
+    fn report_of(rows: &[(&ScanItem, bool)]) -> mc_core::models::CleanReport {
+        let mut report = mc_core::models::CleanReport::default();
+        for (item, success) in rows {
+            report.add(cleaned(item, *success));
+        }
+        report
+    }
+
+    /// 走生产路径造待删项：`build_marked_items` 是 `delete_marked` 唯一的项构造入口，
+    /// 测试不另手搓 `ScanItem`——否则分类/safety 的来源就成了测试自己给的，判据落空。
+    fn produced_items(pairs: &[(&str, u64)]) -> Vec<ScanItem> {
+        build_marked_items(pairs.iter().map(|(p, s)| (PathBuf::from(p), *s)).collect())
+    }
+
+    /// R6/AE2：分析器删除写进账本的命令类型必须是 `Analyze`，且响应带 `run_id`。
+    ///
+    /// **压的是 `ANALYZER_LEDGER_COMMAND` 这个调用点实际使用的常量**——与 uninstall.rs/orphans.rs
+    /// 同形，理由也同：若判据落在一个自己转发正确值的测试包装上，把调用点改回 `Clean` 它依旧会绿。
+    #[test]
+    fn analyzer_delete_is_recorded_as_analyze_not_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("history.jsonl");
+        let items = produced_items(&[("/Users/tester/Movies/x.mov", 900)]);
+        let refs: Vec<&ScanItem> = items.iter().collect();
+        let report = report_of(&[(&items[0], true)]);
+
+        // 与 delete_marked 的调用点逐字同源：同一个常量、同一个 record_run_at。
+        let run_id = history::record_run_at(ANALYZER_LEDGER_COMMAND, &refs, &report, &ledger);
+        assert!(run_id.is_some(), "有成功项应写账本并回传 run_id 供历史页放回（R6）");
+
+        let loaded = history::load(&ledger);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(
+            loaded[0].command,
+            HistoryCommand::Analyze,
+            "分析器删除不得记为 clean——类型只影响展示，故必须如实"
+        );
+        assert_eq!(loaded[0].command.label(), "analyze", "类型列应显示 analyze");
+    }
+
+    /// R8/R11/AE11：账本行的分类必须是来源标签且非空。
+    ///
+    /// 极性成对：既断言标签在场，也断言**没有空名分类**、也**没有落到中立兜底
+    /// `CATEGORY_UNCATEGORIZED`**。后两条是这条改动真正要防的回归——把源头的分类改回
+    /// `String::new()`，账本会把它归入「未分类」而不是报错，行仍然写得出来、总量仍然守恒，
+    /// 只断言「标签在场」会红，但若有人反过来把断言写成「分类非空」就会假绿（兜底名也非空）。
+    #[test]
+    fn ledger_row_category_is_the_source_label_not_empty_nor_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("history.jsonl");
+        let items = produced_items(&[("/Users/tester/Movies/x.mov", 900)]);
+        let refs: Vec<&ScanItem> = items.iter().collect();
+        let report = report_of(&[(&items[0], true)]);
+
+        history::record_run_at(ANALYZER_LEDGER_COMMAND, &refs, &report, &ledger)
+            .expect("有成功项应写出一行");
+        let entry = &history::load(&ledger)[0];
+
+        assert!(
+            entry.categories.iter().all(|c| !c.name.is_empty()),
+            "任何删除路径都不得产出空名分类统计（R11）"
+        );
+        assert!(
+            entry.categories.iter().any(|c| c.name == CATEGORY_ANALYZER_SELECTION),
+            "分类必须是核心层的分析器来源标签（R8）"
+        );
+        assert!(
+            entry
+                .categories
+                .iter()
+                .all(|c| c.name != mc_core::models::CATEGORY_UNCATEGORIZED),
+            "落到中立兜底名说明源头又变回了空分类——那是本单元要消灭的形态，兜底档不是目的地"
+        );
+    }
+
+    /// R8/KTD4/KTD12：给分类打标签**不软化 safety**。
+    ///
+    /// 这是拒绝 `rules::attributions_for_paths` 的直接后果检验：它的 safety 未命中时是
+    /// `None`，若被拿来同时填分类与等级，用户文档这类未知路径会从 Risky 掉出去，
+    /// type-to-confirm 就形同虚设。故用一条未命中规则的路径同时断言两件事——标签有了、
+    /// 等级仍是 Risky，且写进账本的项与授权闸看到的是同一批。
+    #[test]
+    fn source_label_does_not_soften_safety_of_unmatched_paths() {
+        let items = produced_items(&[("/Users/tester/Documents/report.txt", 10)]);
+        assert_eq!(
+            items[0].category, CATEGORY_ANALYZER_SELECTION,
+            "未命中规则的路径也带来源标签（标签陈述来源，与是否命中规则无关）"
+        );
+        assert_eq!(
+            items[0].safety,
+            SafetyLevel::Risky,
+            "未命中规则的路径必须仍是 Risky——分类标签只解决账本识别问题，不改变删除授权"
+        );
+        // 授权闸看到的就是这一批：无口令必须被拒（证明 Risky 真的还在起作用，不只是字段值）。
+        assert!(
+            authorize_marked_delete(&items, "", &HashSet::new()).is_err(),
+            "Risky 未软化的可证后果：无口令的删除请求必须被拒"
+        );
+    }
+
+    /// R6：无成功项 → 不写账本、`run_id` 为空（前端据此不承诺历史页可放回）。
+    #[test]
+    fn no_successful_item_yields_no_run_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("history.jsonl");
+        let items = produced_items(&[("/Users/tester/Movies/x.mov", 900)]);
+        let refs: Vec<&ScanItem> = items.iter().collect();
+        let report = report_of(&[(&items[0], false)]);
+
+        assert!(
+            history::record_run_at(ANALYZER_LEDGER_COMMAND, &refs, &report, &ledger).is_none(),
+            "全失败不得写账本：那会落下一条从未发生的清理，放回命中它则无落点"
+        );
+        assert!(!ledger.exists(), "不写账本意味着连文件都不该被创建");
+    }
+
+    /// R24：写账本失败只降级为「无 `run_id`」，不让删除报错。
+    ///
+    /// 空 `run_id` 同时表示「无成功项」与「写账本失败」，本轮显式接受这个歧义（与孤儿清理、
+    /// 卸载一致）：两种情形对用户的后果相同——历史页没有这次记录可放回，退回废纸篓手动处理。
+    #[test]
+    fn ledger_write_failure_degrades_to_empty_run_id_not_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // 把账本的父目录位置占成一个**文件**：create_dir_all 必失败，模拟落点不可写。
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"not a dir").unwrap();
+        let ledger = blocker.join("history.jsonl");
+
+        let items = produced_items(&[("/Users/tester/Movies/x.mov", 900)]);
+        let refs: Vec<&ScanItem> = items.iter().collect();
+        let report = report_of(&[(&items[0], true)]);
+
+        assert!(
+            history::record_run_at(ANALYZER_LEDGER_COMMAND, &refs, &report, &ledger).is_none(),
+            "写账本失败应降级为空 run_id，绝不冒充成功的锚点"
+        );
+        assert_eq!(report.success_count, 1, "删除结果不因记账失败而改变（R24）");
+    }
+
+    /// R29：账本行的总释放量等于各分类体积之和，成功项数等于各分类项数之和。
+    ///
+    /// 分析器这条路径的全部项共用同一个分类，故守恒的风险不在「分类分裂」而在「项集不同源」：
+    /// 交给记账的 `refs` 必须就是交给 `Engine::clean` 的那一批。含一个失败项，确保守恒在
+    /// 「有失败项」时也成立（失败项既不进总量也不进分类）。
+    #[test]
+    fn ledger_row_totals_equal_category_sums() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("history.jsonl");
+        let items = produced_items(&[
+            ("/Users/tester/Movies/x.mov", 900),
+            ("/Users/tester/Movies/y.mov", 100),
+            ("/Users/tester/Movies/z.mov", 30),
+        ]);
+        let refs: Vec<&ScanItem> = items.iter().collect();
+        let report = report_of(&[(&items[0], true), (&items[1], true), (&items[2], false)]);
+
+        history::record_run_at(ANALYZER_LEDGER_COMMAND, &refs, &report, &ledger)
+            .expect("有成功项应写出一行，否则下面的对账无从谈起");
+        let entry = &history::load(&ledger)[0];
+
+        let cat_size: u64 = entry.categories.iter().map(|c| c.size).sum();
+        let cat_count: usize = entry.categories.iter().map(|c| c.count).sum();
+        assert_eq!(entry.freed, cat_size, "总释放量必须等于各分类体积之和（R29）");
+        assert_eq!(entry.count, cat_count, "成功项数必须等于各分类项数之和（R29）");
+        assert_eq!(entry.freed, 1000, "失败项的体积不得混入总量");
+    }
+
+    /// 纵深防御：直接钉住调用点用的那个常量本身（同 uninstall.rs / orphans.rs）。
+    ///
+    /// 上一批用例经 `record_run_at` 走真实写入路径，这一条只压常量——两者一起使得
+    /// 「改调用点」与「改常量」两种回退都至少有一条判据变红。
+    #[test]
+    fn analyzer_ledger_command_constant_is_analyze() {
+        assert_eq!(ANALYZER_LEDGER_COMMAND, HistoryCommand::Analyze);
+        assert_eq!(ANALYZER_LEDGER_COMMAND.label(), "analyze");
+    }
+
+    /// R8：来源标签取核心层常量，不是本文件的本地字面量。
+    ///
+    /// 三条分析器删除路径（TUI 两条 + GUI 这条）必须写出同一个分类名，否则同一份账本的同一列
+    /// 里会并排出现两三个说法。前端侧的镜像常量由 `categories.test.ts` 直读 `models.rs` 做
+    /// parity 断言；这里钉住后端这一侧确实引用了那个常量、以及它的字面量取值。
+    #[test]
+    fn source_label_is_the_shared_core_constant() {
+        assert_eq!(CATEGORY_ANALYZER_SELECTION, mc_core::models::CATEGORY_ANALYZER_SELECTION);
+        assert_eq!(
+            CATEGORY_ANALYZER_SELECTION, "磁盘分析器选中项",
+            "常量取值变化会同时打断前端镜像与三面账本读取，故在此显式钉住字面量"
+        );
     }
 }

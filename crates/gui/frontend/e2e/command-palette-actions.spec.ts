@@ -12,6 +12,7 @@ import {
   analyzeStream,
   analyzeCompleted,
 } from "./support/fixtures";
+import { CATEGORY_APP_BUNDLE } from "../src/lib/categories";
 
 // 命令面板路由内动作命令 E2E（U5 / R1–R6）。
 // 契约：路由挂载后向面板注册「此刻可执行」的动作命令，随相位/选择态增删，卸载即消失；
@@ -108,7 +109,7 @@ test("R2 Purge：idle（默认目标 ~/）→ 见『选择目录』+『开始扫
 test("R2 Uninstall：listReady 见『重新扫描应用』、无『移入废纸篓』；reviewReady 有选中则出现删除命令", async ({ page }) => {
   const app = appInfo("Foo", 40 * MB);
   const leftovers = scanResult([
-    scanItem(app.path, 40 * MB, { category: "应用" }),
+    scanItem(app.path, 40 * MB, { category: CATEGORY_APP_BUNDLE }),
     scanItem("/Users/tester/Library/Caches/com.example.foo", 5 * MB, { category: "缓存" }),
   ]);
   await installTauriMock(page, {

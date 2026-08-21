@@ -13,12 +13,14 @@
     type PathSafety,
     type NodeAttribution,
     type AnalyzeEntry,
+    type CleanReport,
   } from "../lib/ipc";
   import { analyzeCommand, formatBytes, dirSegments } from "../lib/format";
   import { ancestorPathsTo } from "../lib/navpath";
   import { LiveTree } from "../lib/livetree";
   import { withViewTransition } from "../lib/transition";
   import { nextToast, dismissToast, type ToastState } from "../lib/toast";
+  import { analyzerDeleteNotice } from "../lib/analyzer-delete-notice";
   import Shell from "../lib/Shell.svelte";
   import SummaryHeader from "../lib/SummaryHeader.svelte";
   import UndoToast from "../lib/UndoToast.svelte";
@@ -89,6 +91,16 @@
   let confirmItems = $state<ConfirmItem[] | null>(null);
   let deletingPath = $state("");
   let toast = $state<ToastState>(null);
+  /**
+   * 删除完成后那条**只陈述事实**的提示文本（U7 / R13 R21），随 toast 一同呈现与消失。
+   *
+   * 与 toast 分开存：`toast.ts` 的单实例状态被五条路由共用，只有分析器这一条需要这句话，
+   * 把它塞进共享状态会让另外四条路由背上一个永远为 null 的字段。
+   *
+   * 这里**没有**、也不该有就地撤销入口。理由不是"界面上放不下"，而是缓存一致性——
+   * 详见 `analyzer-delete-notice.ts` 的模块注释与后端 `delete_marked` 的文档注释。
+   */
+  let deleteNotice = $state<string | null>(null);
   /**
    * 上次从大文件清单跳转的目标路径（KTD5）。
    *
@@ -618,11 +630,21 @@
     if (paths.length === 0) return;
     error = null; // 清空上一轮分析期可能残留的错误横幅
     deletingPath = "";
+    // 清掉上一次删除的放回结论（评审 #3）。它比同样残留的 toast 更必须清：toast 说的是
+    // 「已移废纸篓 N 项」——一件**已经发生**的事，本次删除失败也不改变它的真假；而这句提示
+    // 说的是「这些项能不能放回」——一个关于**当前状态**的结论。本次删除 reject 或零成功项时
+    // 赋值语句根本不会执行（它在 `deleted.length > 0` 分支内），上一次那句「可在历史页放回 N 项」
+    // 就会挂在屏上被读成本次的结论，而本次一项都没删掉。
+    deleteNotice = null;
     setPhase("deleting");
     let deleted: string[] = [];
     let freed = 0;
+    // 后端回执（U7/KTD6）：report 用来数落点映射，run_id 用来判断历史页有没有这次记录。
+    // 两者都拿不到（命令层 reject）时保持 null——提示函数据此不编造任何关于放回的结论。
+    let report: CleanReport | null = null;
+    let runId: string | null = null;
     try {
-      await deleteMarked(paths, token, confirmedRiskyPaths, (e) => {
+      const response = await deleteMarked(paths, token, confirmedRiskyPaths, (e) => {
         if (typeof e === "string") return;
         if ("CleaningFile" in e) {
           deletingPath = e.CleaningFile.path;
@@ -633,6 +655,8 @@
           error = e.Error;
         }
       });
+      report = response.report;
+      runId = response.run_id;
     } catch (err) {
       error = String(err);
     }
@@ -672,6 +696,10 @@
       largeFilesReloadToken += 1;
       // 与 Clean 一致的诚实提示：已移废纸篓、可在访达恢复（R10，单实例）。
       toast = nextToast(toast, deleted.length, freed);
+      // 第二行事实提示：指向历史页，但**按本批落点映射的实际结果限定**（R13）。一句笼统的
+      // 「可在历史页放回」对未捕获落点的项就是一句数据恢复承诺——那些项账本里没有映射，
+      // 历史页放不回来，只能去废纸篓手动处理。判断在纯函数里，护栏见其单测。
+      deleteNotice = analyzerDeleteNotice(report, runId).message;
     }
     setPhase("ready");
   }
@@ -684,13 +712,25 @@
     return maxChildSize > 0 ? Math.max(2, (size / maxChildSize) * 100) : 0;
   }
 
+  /**
+   * 收起 toast，并连带清掉那条事实提示。
+   *
+   * 两者必须同生同灭：提示说的是「这次删除的项能不能从历史页放回」，toast 一走它就没有了
+   * 指代对象。收在一个函数里而不是在两个调用点各写一遍——自动消失与手动关闭漏掉任何一处，
+   * 都会让下一次删除的 toast 挂着上一次的结论（上一次全捕获、这一次没捕获时正好说反）。
+   */
+  function dismiss() {
+    toast = dismissToast();
+    deleteNotice = null;
+  }
+
   // toast 自动消失（6s）；新一次删除会重置计时（seq 变化触发 effect 重跑）。
   $effect(() => {
     const t = toast;
     if (!t) return;
     const seq = t.seq;
     const timer = setTimeout(() => {
-      if (toast?.seq === seq) toast = dismissToast();
+      if (toast?.seq === seq) dismiss();
     }, 6000);
     return () => clearTimeout(timer);
   });
@@ -952,8 +992,9 @@
     <UndoToast
       count={toast.count}
       freed={toast.freed}
+      note={deleteNotice}
       onRestore={restoreInFinder}
-      onDismiss={() => (toast = dismissToast())}
+      onDismiss={dismiss}
     />
   {/key}
 {/if}

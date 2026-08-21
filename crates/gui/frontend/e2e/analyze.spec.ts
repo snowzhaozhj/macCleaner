@@ -20,7 +20,7 @@ import {
   entryBatch,
   dirNode,
   cleanStream,
-  cleanReport,
+  cleanResponse,
   pathSafety,
   nodeAttributions,
   largeFileReport,
@@ -419,7 +419,7 @@ test("删除后清单不再列出已删项，条目数随之减少", async ({ pa
     classify_marked: { result: pathSafety([target]) },
     delete_marked: {
       events: cleanStream([target], 300 * MB),
-      result: cleanReport([target], 300 * MB),
+      result: cleanResponse([target], 300 * MB),
     },
   });
 
@@ -451,7 +451,7 @@ test("删除后清单重取失败：沿用错误分支，不把已展示的清�
     classify_marked: { result: pathSafety([target]) },
     delete_marked: {
       events: cleanStream([target], 300 * MB),
-      result: cleanReport([target], 300 * MB),
+      result: cleanResponse([target], 300 * MB),
     },
   });
 
@@ -472,7 +472,7 @@ test("标记已知 Safe 项→分级与证据回查→删除：参数精确且�
     ...defaultHandlers(),
     analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     classify_marked: { result: pathSafety([target]) }, // Safe
-    delete_marked: { events: cleanStream([target], 100 * MB), result: cleanReport([target], 100 * MB) },
+    delete_marked: { events: cleanStream([target], 100 * MB), result: cleanResponse([target], 100 * MB) },
   });
 
   await page.getByRole("checkbox", { name: target }).check();
@@ -497,13 +497,135 @@ test("标记已知 Safe 项→分级与证据回查→删除：参数精确且�
   expect(del?.args.onEvent).toBe("[Channel]");
 });
 
-test("标记已知 Risky 项：规则证据可见→强制 type-to-confirm，删除携带口令", async ({ page }) => {
-  const target = "/Users/tester/Library/Developer/Xcode/Archives";
+// ---- 删除后的事实提示（U7 / R6 R13 R21 / AE2 AE11）----
+//
+// 这三条覆盖落点映射的三种实际结果。**不能只测「有提示」**：一句笼统的「可在历史页放回」
+// 对未捕获落点的项就是一句数据恢复承诺，而那种提示同样会让「有提示」的断言变绿。
+// 故每条都断言措辞按本批实际结果限定，并成对断言当场**没有**就地撤销入口。
+
+const CACHES = "/Users/tester/Library/Caches";
+const BIG_ZIP = "/Users/tester/big.zip";
+
+test("U7 全部捕获到落点：提示指向历史页并给出可放回项数，当场无撤销按钮", async ({ page }) => {
+  await gotoAnalyzeReady(page, {
+    ...defaultHandlers(),
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
+    classify_marked: { result: pathSafety([CACHES]) },
+    delete_marked: {
+      events: cleanStream([CACHES], 100 * MB),
+      // 默认 runId 非空 + 成功项默认带落点映射 → 这一批全部可从历史页放回。
+      result: cleanResponse([CACHES], 100 * MB),
+    },
+  });
+
+  await page.getByRole("checkbox", { name: CACHES }).check();
+  await page.getByRole("button", { name: "删除标记" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "删除" }).click();
+
+  const notice = page.getByTestId("delete-notice");
+  await expect(notice).toContainText("可在「历史」页");
+  await expect(notice).toContainText("1 项");
+  // 不声称文件已被永久删除（GUI 恒走废纸篓），也不声称跨界面视图会同步（R15）。
+  await expect(notice).not.toContainText("永久删除");
+  await expect(notice).not.toContainText("同步");
+  // **不提供就地撤销**：切 tab 会销毁分析路由并丢弃已剪的树，就地撤销必然与它背离（R21）。
+  // 提示旁只保留开访达的既有出口。
+  await expect(page.getByRole("button", { name: "撤销清理" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "在访达中恢复" })).toBeVisible();
+});
+
+test("U7 部分未捕获落点：只对捕获到的那些承诺放回，其余指向废纸篓手动处理", async ({ page }) => {
+  await gotoAnalyzeReady(page, {
+    ...defaultHandlers(),
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
+    classify_marked: { result: pathSafety([CACHES, BIG_ZIP]) },
+    delete_marked: {
+      events: cleanStream([CACHES, BIG_ZIP], 300 * MB),
+      // big.zip 删成功但落点未捕获（并发进程往废纸篓丢东西造成差集歧义等）。
+      result: cleanResponse([CACHES, BIG_ZIP], 150 * MB, { noLanding: [BIG_ZIP] }),
+    },
+  });
+
+  await page.getByRole("checkbox", { name: CACHES }).check();
+  await page.getByRole("checkbox", { name: BIG_ZIP }).check();
+  await page.getByRole("button", { name: "删除标记" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "删除" }).click();
+
+  const notice = page.getByTestId("delete-notice");
+  // 逐项限定：1 项可从历史页放回，另 1 项只能去废纸篓。
+  await expect(notice).toContainText("1 项可在「历史」页放回原址");
+  await expect(notice).toContainText("另 1 项未能记下废纸篓落点");
+  await expect(notice).toContainText("废纸篓里手动放回");
+  // 极性锚点：**不得**把全批 2 项都说成可放回——那正是这条护栏要拦的笼统承诺。
+  await expect(notice).not.toContainText("这 2 项放回原址");
+  await expect(page.getByRole("button", { name: "撤销清理" })).toHaveCount(0);
+});
+
+test("U7 未记入账本（run_id 为空）：不承诺历史页可放回，指向废纸篓", async ({ page }) => {
+  await gotoAnalyzeReady(page, {
+    ...defaultHandlers(),
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
+    classify_marked: { result: pathSafety([CACHES]) },
+    delete_marked: {
+      events: cleanStream([CACHES], 100 * MB),
+      // 落点捕获成功但 run_id 为空（写账本失败）：有落点 ≠ 可放回，没有账本行就没有记录可命中。
+      result: cleanResponse([CACHES], 100 * MB, { runId: null }),
+    },
+  });
+
+  await page.getByRole("checkbox", { name: CACHES }).check();
+  await page.getByRole("button", { name: "删除标记" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "删除" }).click();
+
+  const notice = page.getByTestId("delete-notice");
+  await expect(notice).toContainText("未记入清理历史");
+  await expect(notice).toContainText("废纸篓里手动放回");
+  await expect(notice).not.toContainText("可在「历史」页");
+  await expect(page.getByRole("button", { name: "撤销清理" })).toHaveCount(0);
+});
+
+test("评审 #3 删除失败：不残留上一次的放回结论（提示是关于当前状态的结论，toast 只是既成事实）", async ({ page }) => {
+  // 上一次删除成功留下「可在历史页放回 N 项」，本次删除 reject（命令层失败、零成功项）。
+  // 赋值语句在 `deleted.length > 0` 分支里根本不会执行，故这句提示必须在 runDelete 开头就清掉，
+  // 否则它挂在屏上被读成本次的结论——而本次一项都没删掉。
+  await gotoAnalyzeReady(page, {
+    ...defaultHandlers(),
+    analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
+    classify_marked: { result: pathSafety([CACHES, BIG_ZIP]) }, // 两轮都是 Safe，无 type-to-confirm
+    delete_marked: {
+      sequence: [
+        { events: cleanStream([CACHES], 100 * MB), result: cleanResponse([CACHES], 100 * MB) },
+        { error: "删除失败：目标被占用" },
+      ],
+    },
+  });
+
+  // 第一轮：成功，留下指向历史页的提示。
+  await page.getByRole("checkbox", { name: CACHES }).check();
+  await page.getByRole("button", { name: "删除标记" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "删除" }).click();
+  await expect(page.getByTestId("delete-notice")).toContainText("可在「历史」页");
+
+  // 第二轮：命令层 reject。
+  await page.getByRole("checkbox", { name: BIG_ZIP }).check();
+  await page.getByRole("button", { name: "删除标记" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "删除" }).click();
+
+  // 先等错误落地——它证明这一轮确实跑完了，否则「提示消失」可能只是断言跑得比删除快。
+  await expect(page.getByRole("alert")).toContainText("删除失败：目标被占用");
+  // 那句放回结论必须已经消失。
+  await expect(page.getByTestId("delete-notice")).toHaveCount(0);
+  // 而 toast 仍在：它说的是「已移到废纸篓 N 项」——一件已经发生的事，本次失败不改变其真假。
+  // 这条同时是防假绿的锚点：若 toast 已被 6s 计时器收走，提示的缺席就不能证明任何东西。
+  await expect(page.getByText(/已移到废纸篓 · 释放/)).toBeVisible();
+});
+
+test("标记已知 Risky 项：规则证据可见→强制 type-to-confirm，删除携带口令", async ({ page }) => {  const target = "/Users/tester/Library/Developer/Xcode/Archives";
   await gotoAnalyzeReady(page, {
     ...defaultHandlers(),
     analyze: { events: analyzeStream(10, 800 * MB), result: analyzeCompleted(sampleTree()) },
     classify_marked: { result: pathSafety([target], [target]) }, // Risky
-    delete_marked: { events: cleanStream([target], 100 * MB), result: cleanReport([target], 100 * MB) },
+    delete_marked: { events: cleanStream([target], 100 * MB), result: cleanResponse([target], 100 * MB) },
   });
 
   await page.getByRole("checkbox", { name: target }).check();
@@ -824,7 +946,7 @@ test("删除已展开节点后清理审查面孔与 CLI 提示", async ({ page }
     },
     delete_marked: {
       events: cleanStream([target], 100 * MB),
-      result: cleanReport([target], 100 * MB),
+      result: cleanResponse([target], 100 * MB),
     },
   });
 

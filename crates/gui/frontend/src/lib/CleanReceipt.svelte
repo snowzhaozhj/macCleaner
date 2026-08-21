@@ -5,10 +5,11 @@
    * 刻意**无 confetti、无大绿勾 hero**（不庆祝、不表演）。
    *
    * **恢复行为按路由注入**（KTD5）：
-   * - clean/purge 传 `onUndo`（真一键确定性放回）→ 呈现「撤销清理」；点后渲染 RestoreReport
-   *   三态（放回/跳过/失败），跳过与失败视觉分列；成功后按钮转已恢复态（防二次点击重跑 restore
-   *   产生「全失败」报告，R7）；无落点/报错 → 退回 Finder 手动放回（R4）。
-   * - uninstall 不传 `onUndo` → 只呈现既有「在访达中恢复」（开 Finder），行为不变。
+   * - clean/purge/orphans/uninstall 传 `onUndo`（真一键确定性放回）→ 呈现「撤销清理」；点后渲染
+   *   RestoreReport 三态（放回/跳过/失败），跳过与失败视觉分列；成功后按钮转已恢复态（防二次点击
+   *   重跑 restore 产生「全失败」报告，R7）；无落点/报错 → 退回 Finder 手动放回（R4）。
+   * - uninstall 额外传 `undoNote`：逐项计数说不清「应用回来了没有」，故由路由判读本体是否回位（R30）。
+   * - 不传 `onUndo` 的路由（如分析器删除）→ 只呈现既有「在访达中恢复」（开 Finder），行为不变。
    */
   import { formatBytes, summarizeReport } from "./format";
   import {
@@ -26,6 +27,7 @@
     onRestore,
     onUndo = null,
     onUndone = null,
+    undoNote = null,
   }: {
     report: CleanReport;
     /** Finder 手动放回（打开废纸篓）——所有路由都有，作真 undo 的降级与 uninstall 的唯一路径。 */
@@ -34,6 +36,14 @@
     onUndo?: (() => Promise<RestoreReport>) | null;
     /** 撤销成功（放回 > 0）后回调，供父组件收起对应 UndoToast，避免「已移到废纸篓」文案与事实矛盾。 */
     onUndone?: (() => void) | null;
+    /**
+     * 路由注入的**撤销结果补充判读**，收本组件自己拿到的 `RestoreReport`、返回一句话（或 null 不渲染）。
+     *
+     * 存在的理由是逐项计数回答不了某些路由的核心问题：卸载那边一次删除是一个语义单元，
+     * 「已放回 3 项」不能说明应用回来了没有（本体可能因原址被占仍留在废纸篓，R30）。
+     * 判读逻辑属于路由（只有它知道哪一项是本体），故以函数注入；本组件不认识任何路由概念。
+     */
+    undoNote?: ((result: RestoreReport) => string | null) | null;
   } = $props();
 
   const r = $derived(summarizeReport(report));
@@ -46,6 +56,9 @@
   const counts = $derived(restoreResult ? countRestore(restoreResult) : null);
   const failedOutcomes = $derived(restoreResult ? pickFailed(restoreResult) : []);
   const skippedOutcomes = $derived(restoreResult ? pickSkipped(restoreResult) : []);
+  // 路由的补充判读（如卸载的「本体是否回位」）。与计数同源于同一份 restoreResult，
+  // 故两者不会各自基于不同的报告说话。
+  const note = $derived(restoreResult && undoNote ? undoNote(restoreResult) : null);
 
   async function handleUndo() {
     if (!onUndo || undoState === "running" || undoState === "done") return;
@@ -104,6 +117,11 @@
             <span class="muted">· {counts.unknown} 项状态无法识别</span>
           {/if}
         </p>
+        {#if note}
+          <!-- 路由判读排在逐项计数**之前**读到的位置（紧随合计行）：它回答的是用户真正问的那句话，
+               而计数只是构成。放在跳过/失败清单之后会让结论沉到折叠区下方。 -->
+          <p class="bundle-note">{note}</p>
+        {/if}
         {#if skippedOutcomes.length > 0}
           <section class="skips">
             <p class="sec-head">以下项已跳过（原文件未受影响）：</p>
@@ -193,6 +211,13 @@
   .restore-hint {
     margin: 0;
     color: var(--ink-muted);
+    font-size: 0.9em;
+  }
+  /* 路由判读是结论句，比逐项计数更该被读到：用主文本色、不做 danger 着色——
+     「本体未回位」是事实陈述而非错误，染红会把它和放回失败混为一谈。 */
+  .bundle-note {
+    margin: 0;
+    color: var(--ink-primary);
     font-size: 0.9em;
   }
   .restore-hint.error {

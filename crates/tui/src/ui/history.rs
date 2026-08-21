@@ -9,7 +9,7 @@
 //! - 覆盖声明必须点名两类缺口，不给"所有清理都会记录"这类会被证伪的笼统承诺（R15）。
 
 use crate::app::{App, HistoryView, ProbeState, UndoOutcome};
-use crate::history::{humanize_age, now_unix_secs, LEDGER_COVERAGE_NOTE};
+use crate::history::{humanize_age, now_unix_secs, LEDGER_COVERAGE_NOTE, LEDGER_SCOPE_DETAIL};
 use crate::theme;
 use crate::ui::{chrome, text};
 use humansize::{format_size, DECIMAL};
@@ -219,12 +219,22 @@ fn render_list(f: &mut Frame, area: Rect, view: &HistoryView) {
             )),
             Line::from(""),
             Line::from(Span::styled(
-                "  运行 Clean 或 Purge 清理后，记录会在此累计。",
+                // 不再只提 Clean 与 Purge：五类命令现在全都记账，只列两类会让用过卸载或
+                // 分析器删除的用户以为自己那次不算。这一句独立于覆盖声明常量，是第二个
+                // 说谎点——改常量而漏改它，同一页就会自相矛盾。
+                "  运行任一清理命令后，记录会在此累计。",
                 Style::default().fg(theme::ink_muted()),
             )),
             Line::from(""),
             Line::from(Span::styled(
                 format!("  {LEDGER_COVERAGE_NOTE}"),
+                Style::default().fg(theme::ink_muted()),
+            )),
+            Line::from(""),
+            // 补充说明只在空态给：这里有版面，而列表头没有。内容是主声明装不下、
+            // 但不说就会被证伪的三件事（卸载的按面语义差异、analyze 的来源、账本记什么且可整份删除）。
+            Line::from(Span::styled(
+                format!("  {LEDGER_SCOPE_DETAIL}"),
                 Style::default().fg(theme::ink_muted()),
             )),
         ];
@@ -241,6 +251,10 @@ fn render_list(f: &mut Frame, area: Rect, view: &HistoryView) {
     let start = chrome::window_start(cursor, visible);
     let end = (start + visible).min(total);
     let now = now_unix_secs();
+    // 类型列宽是**列**属性，与 `now` 一样在循环外算一次。取最长命令标签 + 1 空格分隔，
+    // 不写魔数：写死的 8 会把 `uninstall`（9 宽）截成 `uninstal…`，且下一次新增变体时
+    // 又会静默截断一次。
+    let cmd_col_w = mc_core::history::command_label_width() + 1;
 
     let items: Vec<ListItem> = (start..end)
         .filter_map(|display_idx| {
@@ -270,7 +284,7 @@ fn render_list(f: &mut Frame, area: Rect, view: &HistoryView) {
                     text::fit_width(&humanize_age(now.saturating_sub(summary.timestamp)), 10),
                     style,
                 ),
-                Span::styled(text::fit_width(&summary.command, 8), style),
+                Span::styled(text::fit_width(&summary.command, cmd_col_w), style),
                 Span::styled(
                     format!("{:>10}", format_size(summary.freed, DECIMAL)),
                     Style::default().fg(theme::ink_muted()),
@@ -527,7 +541,53 @@ mod tests {
             .collect::<String>()
     }
 
+    /// 五类命令标签在列表行里都完整显示，不被列宽截断（R26）。
+    ///
+    /// `uninstall` 是 9 宽，而这一列此前写死 8——`truncate_end` 会把它渲染成 `uninstal…`。
+    ///
+    /// **断言压的是截断形态，不是「屏幕含这个词」。** 后者曾经能抓住这个 bug，但覆盖声明
+    /// 改成正面列举五类之后，`clean`/`uninstall`/`analyze` 这些词在声明里**永远**存在，
+    /// 于是「屏幕含 uninstall」恒为真、护栏被另一个单元的文案改动悄悄架空——判据满足、
+    /// 产物撒谎，本仓 `assertion-and-artifact-decoupled-green-lies` 记的正是这类。
+    /// 故这里查每个标签**截断后的形态**是否出现，并在单元级压住宽度契约本身。
+    #[test]
+    fn all_command_labels_render_without_truncation() {
+        let entries: Vec<HistorySummary> = mc_core::history::HistoryCommand::ALL
+            .iter()
+            .enumerate()
+            .map(|(i, cmd)| summary(&format!("r{i}"), 100 + i as u64, cmd.label()))
+            .collect();
+        let app = app_with(entries, 0, 5);
+        // 高度取 40：五行必须全部落进可见窗口，否则漏渲染的那几行会让下面的断言
+        // 无从判断（高度 20 时列表区放不下 5 行，clean 那行压根没渲染）。
+        let screen = render(100, 40, &app);
+
+        let width = mc_core::history::command_label_width() + 1;
+        for cmd in mc_core::history::HistoryCommand::ALL {
+            let label = cmd.label();
+            // 单元级：列宽契约本身必须容纳这个标签（宽度不足时 fit_width 会补省略号）。
+            let cell = text::fit_width(label, width);
+            assert!(
+                !cell.contains('…'),
+                "列宽 {width} 装不下类型标签 `{label}`，会被渲染成 {cell:?}"
+            );
+            // 渲染级：屏幕上必须出现「标签 + 紧跟一个填充空格」。
+            //
+            // 为什么是这个形状而不是「屏幕含这个标签」：`fit_width` 右补空格到列宽，故完整
+            // 渲染的单元格一定是 `label` 后面跟空格；被截断时变成 `uninsta…`（注意是
+            // `max_width - 1` 个字符加省略号，不是少一个字符），于是这个形状消失。
+            // 而覆盖声明里这些词后面跟的是顿号或句号——所以声明满足不了它。这一点是必需的：
+            // 声明改成正面列举五类之后，「屏幕含 uninstall」恒为真，护栏会被声明架空。
+            let cell_in_row = format!("{label} ");
+            assert!(
+                screen.contains(&cell_in_row),
+                "屏幕上没有 `{label}` 的完整单元格（应为标签紧跟填充空格），说明渲染没用上正确的列宽"
+            );
+        }
+    }
+
     // ===== 列表标题的两类披露（R3）=====
+
 
     #[test]
     fn title_shows_count_without_disclosures_when_nothing_was_dropped() {
@@ -703,18 +763,33 @@ mod tests {
 
     #[test]
     fn empty_state_renders_coverage_note_not_a_universal_promise() {
-        // AE2 + AE10：空态既要正常（非错误），又要在同一屏给出覆盖声明。
+        // AE2 + AE7：空态既要正常（非错误），又要在同一屏给出**完整**矩阵。
         let app = app_with(vec![], 0, 0);
-        let lines = {
-            // 直接查文案常量与空态是否走同一条分支（屏幕上的中文会被 TestBackend 撑开单元格）。
-            let view = app.history.as_ref().unwrap();
-            assert_eq!(view.len(), 0);
-            crate::history::LEDGER_COVERAGE_NOTE
-        };
-        assert!(lines.contains("卸载"), "覆盖声明必须点名卸载：{lines}");
-        // 渲染本身不 panic，且屏幕上出现账本路径（ASCII 可断言）。
+        let view = app.history.as_ref().unwrap();
+        assert_eq!(view.len(), 0);
+
+        // 空态必须同时渲染主声明与补充说明——两者合起来才是完整矩阵。只给主声明会漏掉
+        // 卸载的按面语义差异与「账本记什么、可整份删除」；`ad61804` 那次的教训正是页头与
+        // 空态各说一半。屏幕上的中文会被 TestBackend 撑开单元格，故断言走常量本身，
+        // 屏幕只查它们确实进了这一屏（ASCII 锚点）。
+        let note = crate::history::LEDGER_COVERAGE_NOTE;
+        let detail = crate::history::LEDGER_SCOPE_DETAIL;
+        for cmd in mc_core::history::HistoryCommand::ALL {
+            assert!(
+                note.contains(cmd.label()),
+                "空态的覆盖声明必须覆盖类型 `{}`：{note}",
+                cmd.label()
+            );
+        }
+        assert!(
+            detail.contains("本体") && detail.contains("整份删除"),
+            "补充说明必须给出按面语义差异与唯一的补救手段：{detail}"
+        );
+        // 渲染本身不 panic，且屏幕上出现账本路径与两段文案的 ASCII 锚点。
         let screen = render(100, 24, &app);
         assert!(screen.contains("history.jsonl"), "应标注数据来源路径");
+        assert!(screen.contains("uninstall"), "主声明应真的渲染进这一屏");
+        assert!(screen.contains("analyze"), "补充说明应真的渲染进这一屏");
     }
 
     #[test]

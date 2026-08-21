@@ -28,6 +28,40 @@ pub enum DeleteMode {
     Permanent,
 }
 
+/// 应用本体的分类名，三面卸载共用（R9）。
+///
+/// 补齐账本覆盖前，这个分类在三面是三个不同的字面量（`app_resolver` 的「已安装应用」、
+/// CLI 的 `Application`、GUI 的「应用」），它们会并排出现在同一份账本的同一列里，
+/// 让一台机器上的历史读起来像三个不同功能。
+///
+/// 它还承担一件账本侧的事：卸载部分成功时（本体被占用删失败、残留删成功），
+/// 本条记录的分类构成里**没有这一项**就是「本体没被删掉」的可读证据（R10）。
+/// 故它必须是三面同一个值，否则读取侧无法用一个锚点判断。
+pub const CATEGORY_APP_BUNDLE: &str = "应用本体";
+
+/// 磁盘分析器里手选删除项的分类名。
+///
+/// 分析器删的是用户在树上手选的任意路径，天然没有规则给的分类。这个标签**陈述来源**
+/// （这批路径从哪来），而不是陈述性质（它们是什么东西）——后者是它不知道的事。
+/// 参见 `docs/solutions/logic-errors/fallback-branch-asserts-what-it-cannot-know.md`：
+/// 兜底档若要说一句有内容的话，它就不是兜底档。
+///
+/// 不用 `rules::attributions_for_paths` 回查规则来填这个分类：那个结构体的 `safety`
+/// 字段在未命中时返回 `None` 而非 `Risky`，不是删除链路要的 fail-closed 通道；让账本管线
+/// 消费它等于给归因开一条通向删除链路的新入口。分析器项的 safety 与证据文案仍只来自
+/// `rules::deletion_evidence_for_paths`。
+pub const CATEGORY_ANALYZER_SELECTION: &str = "磁盘分析器选中项";
+
+/// 空分类的中立兜底名（账本内部使用）。
+///
+/// 空分类项本身是调用方缺陷，拦在源头（各面测试断言自己的路径不产出空分类）。但账本
+/// 收到一个时，既不能产出空名统计项，也不能把它丢掉：丢掉会让「总释放量 == 各分类之和」
+/// 这条不变量失效（它的体积仍计入总量）。归入分析器来源也不行——那是替调用方猜来源，
+/// 会把未来任何 Results 路径的分类缺失误标成分析器删除。
+///
+/// 「未分类」是真正中立的表述，只收留未知、不断言性质；「其他」这类词做不到。
+pub const CATEGORY_UNCATEGORIZED: &str = "未分类";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScanItem {
     pub path: PathBuf,

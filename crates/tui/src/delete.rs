@@ -43,27 +43,40 @@ fn scan_items_from_confirm(list: &[ConfirmItem]) -> Vec<ScanItem> {
         .collect()
 }
 
+/// 分析器删除写账本用的命令类型。
+///
+/// 它是一个常量而不是从 `app.active_command` 推出来的值，因为那条路在这里恒为 `None`：
+/// `progress::transition_to_sorting` 在 finalize 时清空它，而两条分析器删除路径都在那之后。
+/// `start_cleaning_from_analyzer` 是三条分析器路径的唯一漏斗，故这个值在那一处使用即够。
+const ANALYZER_LEDGER_COMMAND: HistoryCommand = HistoryCommand::Analyze;
+
 /// 本次删除该以哪个命令类型写账本；`None` 表示**显式不记录**。
 ///
 /// 穷尽匹配 `ActiveCommand` 四个变体（刻意不写 `_ =>` 兜底）：新增变体时编译期报错，
 /// 强制重新作出"记不记、记成什么"的决定，而不是靠兜底分支静默继承（R5）。
 ///
-/// `Uninstall`/`Analyze` 返回 `None` 不是遗漏，别顺手补上（KTD1）：
-/// - 三面的 uninstall（CLI/GUI/TUI）今天都不写账本，GUI 分析器删除也不写。单给 TUI 补上，
-///   会把一个"按命令类型划分"的统一缺口，换成一个"按界面划分"的新不对等——正是本轮要消灭的病。
-/// - 账本的类型列必须诚实：clean/purge 确实来自 `Engine::scan_clean`/`scan_purge`，记为
-///   `Clean`/`Purge` 是可证的；分析器删除没有诚实的既有变体可用，而为它新增变体等于默认了
-///   "它该被记录"这个尚未成立的前提。跨三面的 uninstall/analyze 记录留作独立工作线。
+/// 四个变体现在全都记录，各自的类型都是可证的：clean/purge 来自
+/// `Engine::scan_clean`/`scan_purge`，uninstall 来自 `Engine::scan_uninstall`。
+/// **不得把 uninstall/analyze 挂到 `Clean` 上省事**——类型列撒谎在本仓有先例被当真 bug 修过
+/// （孤儿清理曾在 CLI 里显示成 clean）。
 ///
-/// **`None` 入参同样返回 `None`**，且这是真实会走到的分支而非防御性摆设：
+/// `Analyze` 这一支要注意它**不是分析器删除的实际来源**：
 /// `progress::transition_to_sorting` 在 finalize 时把 `active_command` 清成 `None`，而两条
-/// 分析器删除路径都发生在它之后——即分析器删除实际是以 `None` 抵达这里的。两者都映射到
-/// "不记录"，故结论一致；`Analyze` 分支则作为 fail-closed 的第二道保险留存。
+/// 分析器删除路径都发生在它之后，故分析器删除实际是以 `None` 抵达这里的——真实来源是
+/// `start_cleaning_from_analyzer` 显式传入的常量（那是三条分析器路径的唯一漏斗）。
+/// 这一支仍映射到记录，因为它是**可信信号**：留在"不记录"会让任何未来不经漏斗、但
+/// `active_command` 确为 `Analyze` 的删除路径静默不记账，等于把本轮消灭的缺口换个形状放回来。
+///
+/// **`None` 入参必须映射到不记录**，且这不是防御性摆设——它是唯一的不可信来源。显式否掉
+/// 「既然分析器就是以 `None` 到达的，那就让 `None` 映射到 `Analyze`」这条捷径：那是 fail-open，
+/// 任何未来在清空 `active_command` 后走 Results 删除的路径都会被误记成分析器删除。
 fn ledger_command_for(cmd: Option<ActiveCommand>) -> Option<HistoryCommand> {
     match cmd {
         Some(ActiveCommand::Clean) => Some(HistoryCommand::Clean),
         Some(ActiveCommand::Purge) => Some(HistoryCommand::Purge),
-        Some(ActiveCommand::Uninstall | ActiveCommand::Analyze) | None => None,
+        Some(ActiveCommand::Uninstall) => Some(HistoryCommand::Uninstall),
+        Some(ActiveCommand::Analyze) => Some(HistoryCommand::Analyze),
+        None => None,
     }
 }
 
@@ -88,6 +101,15 @@ fn write_ledger_if_requested(
 }
 
 /// 对 Analyze 待删路径重新取核心层证据。批量入口只解析一次内置规则，且未知路径统一为 Risky。
+///
+/// `category` 取核心层的分析器来源标签：分析器项确实没有规则给的分类，但账本行**刻意不含
+/// 任何路径**，各行全靠分类构成承载「这次删了什么」。留空会让账本落下一条无分类无路径、
+/// 却带一键撤销按钮的行——用户无法知道自己要往磁盘上放回什么。标签陈述**来源**
+/// （这批路径由用户在磁盘分析器里手选），不陈述性质（它们是什么东西是它不知道的事）。
+///
+/// safety/impact/recovery 仍只来自 `deletion_evidence_for_paths`，未命中路径 fail-closed
+/// 为 Risky。**不用** `rules::attributions_for_paths` 回查分类：那个结构体的 safety 字段
+/// 未命中时返回 `None` 而非 `Risky`，让账本管线消费它等于给归因开一条通向删除链路的新入口。
 pub(crate) fn analyzer_confirm_items(items: &[(PathBuf, u64)]) -> Vec<ConfirmItem> {
     let paths: Vec<PathBuf> = items.iter().map(|(path, _)| path.clone()).collect();
     items
@@ -97,7 +119,7 @@ pub(crate) fn analyzer_confirm_items(items: &[(PathBuf, u64)]) -> Vec<ConfirmIte
             path: path.clone(),
             size: *size,
             safety,
-            category: String::new(),
+            category: mc_core::models::CATEGORY_ANALYZER_SELECTION.to_string(),
             impact,
             recovery,
         })
@@ -312,9 +334,8 @@ pub(crate) fn start_cleaning_from_analyzer(
         return;
     }
     // live Analyze 需先后台 finalize；这段可能跨越数秒，因此在真正启动删除线程前再复核一次。
-    // 复核顺带交回带真 safety/证据的确认项：分析器项无规则分类，category 留空——空在这里是
-    // **准确**的（它确实没有规则分类），而不是被拍平丢掉的假值；且本轮分析器删除不写账本
-    // （KTD1，见 `ledger_command_for`），故这个空 category 不会流进任何账本条目。
+    // 复核顺带交回带真 safety/证据的确认项，分类是核心层的分析器来源标签（见
+    // `analyzer_confirm_items`）：账本行不含路径，分类构成是「这次删了什么」的唯一线索。
     let Some(authorized) = analyzer_delete_authorized(app, items, confirmed_risky_paths) else {
         return;
     };
@@ -338,9 +359,16 @@ pub(crate) fn start_cleaning_from_analyzer(
             from_live,
         });
     }
-    // 走同一个映射而非在此写死字面 `None`：写死会让这条路径绕开 R5 的"一处表达"，
-    // 也会让映射测试与真实调用点脱钩（改映射不影响这里，即护栏没接上）。
-    let ledger = ledger_command_for(app.active_command);
+    // 分析器删除的命令类型来自**漏斗常量**，不查 `app.active_command`：
+    // `progress::transition_to_sorting` 在 finalize 时已把它清成 `None`，而两条分析器删除
+    // 路径都发生在那之后。查它只会得到 `None`（= 不记录），这个函数正是三条分析器路径的
+    // 唯一漏斗，故常量放在这里一处即够。
+    //
+    // 常量而非字面量：护栏必须压在调用点**实际使用的那个值**上（与
+    // `gui/src/commands/orphans.rs` 的 `ORPHANS_LEDGER_COMMAND` 同形），否则测一个转发
+    // 包装会绿着骗人。`analyzer_ledger_command_differs_from_active_command_lookup` 把
+    // "这两条路给出不同答案"钉住——任何改回查 `active_command` 的人都在让分析器静默不记账。
+    let ledger = Some(ANALYZER_LEDGER_COMMAND);
     app.marked.clear();
     app.delete_thread = Some(spawn_trash_thread(scan_items, ledger, events));
 }
@@ -502,9 +530,75 @@ mod tests {
             "未匹配任何规则的路径必须 fail-closed 为 Risky，不得是硬写的 Safe"
         );
         assert!(!items[0].impact.is_empty(), "证据文案应来自核心层而非空串");
+        assert_eq!(
+            items[0].category,
+            mc_core::models::CATEGORY_ANALYZER_SELECTION,
+            "分析器项确实没有规则给的分类，但账本行不含路径、全靠分类构成承载「删了什么」，\
+             故取核心层的来源标签而非留空——留空会让账本落下一条无分类无路径却带一键撤销的行"
+        );
+    }
+
+    /// 漏斗常量与「查 `active_command`」给出**不同**答案——这正是那个坑的本质。
+    ///
+    /// 分析器删除以 `None` 抵达 `ledger_command_for`（`transition_to_sorting` 已清空
+    /// `active_command`），故查它恒得「不记录」。任何把 `start_cleaning_from_analyzer`
+    /// 改回查 `active_command` 的人都在让分析器静默不记账，而那条改动**不会**让映射测试红。
+    /// 这条断言把差异本身钉住，读到它的人能立刻看出为什么漏斗必须用常量。
+    #[test]
+    fn analyzer_ledger_command_differs_from_active_command_lookup() {
+        assert_eq!(ANALYZER_LEDGER_COMMAND, HistoryCommand::Analyze);
+        assert_eq!(
+            ledger_command_for(None),
+            None,
+            "分析器删除实际以 None 抵达映射函数"
+        );
+        assert_ne!(
+            Some(ANALYZER_LEDGER_COMMAND),
+            ledger_command_for(None),
+            "漏斗必须用常量：查 active_command 会得到「不记录」，分析器删除于是一条都不进账本"
+        );
+    }
+
+    /// 分析器删除写出的账本行带非空分类，且总量守恒。
+    ///
+    /// 逐字复刻生产路径：分类来自 `analyzer_confirm_items`、命令类型来自漏斗常量、
+    /// 写入走 `write_ledger_if_requested`。任一处被改回留空或改回查 `active_command`，这条都会红。
+    #[test]
+    fn analyzer_delete_writes_ledger_entry_with_provenance_category() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("history.jsonl");
+
+        // 未命中任何规则的用户路径——分析器最典型的删除对象。
+        let confirmed = analyzer_confirm_items(&[(PathBuf::from("/Users/x/Movies/big.mov"), 900)]);
+        let items = scan_items_from_confirm(&confirmed);
+        let refs: Vec<&ScanItem> = items.iter().collect();
+        let mut report = CleanReport::default();
+        report.add(cleaned_ok(&items[0], "/T/big.mov", 77));
+
+        let run_id = write_ledger_if_requested(
+            Some(ANALYZER_LEDGER_COMMAND),
+            &refs,
+            &report,
+            &ledger,
+        );
+        assert!(run_id.is_some(), "分析器删除应写账本并回传 run_id");
+
+        let loaded = mc_core::history::load(&ledger);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].command, HistoryCommand::Analyze, "类型必须是 analyze");
         assert!(
-            items[0].category.is_empty(),
-            "分析器项确实无规则分类，空在这里是准确的——且它不写账本（KTD1）"
+            loaded[0].categories.iter().all(|c| !c.name.is_empty()),
+            "不得产出空名分类统计——界面会渲染成一个前导空格加裸体积的行"
+        );
+        assert_eq!(
+            loaded[0].categories[0].name,
+            mc_core::models::CATEGORY_ANALYZER_SELECTION
+        );
+        let sum: u64 = loaded[0].categories.iter().map(|c| c.size).sum();
+        assert_eq!(loaded[0].freed, sum, "总释放量必须等于各分类之和");
+        assert!(
+            !loaded[0].restorable.is_empty(),
+            "移废纸篓且捕获到落点的项应产生放回映射"
         );
     }
 
@@ -554,18 +648,20 @@ mod tests {
         );
         assert_eq!(
             ledger_command_for(Some(ActiveCommand::Uninstall)),
-            None,
-            "三面的 uninstall 今天都不写账本，单给 TUI 补会造出按界面划分的新不对等（KTD1）"
+            Some(HistoryCommand::Uninstall),
+            "卸载记为 uninstall，不借用 clean 冒充——类型列撒谎有先例被当真 bug 修过"
         );
         assert_eq!(
             ledger_command_for(Some(ActiveCommand::Analyze)),
-            None,
-            "分析器删除本轮不记录：它没有诚实的既有变体可用（KTD1）"
+            Some(HistoryCommand::Analyze),
+            "分析器是可信信号：留在不记录会让未来不经漏斗、但 active_command 确为 Analyze \
+             的路径静默不记账，把缺口换个形状放回来"
         );
         assert_eq!(
             ledger_command_for(None),
             None,
-            "分析器删除实际以 None 抵达（transition_to_sorting 已清空 active_command）"
+            "None 是唯一的不可信来源，必须 fail-closed。分析器删除的真实来源是漏斗常量，\
+             不是这一支——transition_to_sorting 已在它之前清空 active_command"
         );
     }
 
@@ -646,27 +742,57 @@ mod tests {
     /// `ledger_command_mapping_is_exhaustive_and_honest` 压的是映射返回值，这条压的是
     /// "拿着那个 `None` 去走写入路径会发生什么"——两者一起，把"映射说不记"与"于是确实没记"
     /// 都钉住。否则只要有人把写入函数改成忽略 `ledger` 一律写入，前者照旧绿。
+    ///
+    /// 覆盖补齐后 `None` 是**唯一**的不记录来源（四个 `ActiveCommand` 变体全都记录），
+    /// 故样本只剩它一个。下面 `recording_commands_all_write_their_own_type` 是它的反向：
+    /// 没有那条，本条会退化成"什么都不写也能绿"。
     #[test]
     fn non_recording_commands_write_nothing() {
         let target = ledger_item("/Users/x/anything", 100, "系统缓存");
         let mut report = CleanReport::default();
         report.add(cleaned_ok(&target, "/T/anything", 44));
 
-        for cmd in [
-            Some(ActiveCommand::Uninstall),
-            Some(ActiveCommand::Analyze),
-            None,
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = dir.path().join("history.jsonl");
+        let ledger_cmd = ledger_command_for(None);
+
+        let run_id = write_ledger_if_requested(ledger_cmd, &[&target], &report, &ledger);
+
+        assert!(run_id.is_none(), "None 来源不该写账本，故不该有 run_id");
+        assert!(
+            !ledger.exists(),
+            "None 来源不该写账本，账本文件不该被创建（即便本次删除有成功项）"
+        );
+    }
+
+    /// 上一条的反向：四个可信来源各自写出**自己的**类型。
+    ///
+    /// 没有这一条，"不记录的真的没记"可以靠"写入函数什么都不写"满足。有了它，
+    /// 任何把某个变体悄悄改回不记录、或把它们混记成同一类型的改动都会红。
+    #[test]
+    fn recording_commands_all_write_their_own_type() {
+        let target = ledger_item("/Users/x/anything", 100, "系统缓存");
+        let mut report = CleanReport::default();
+        report.add(cleaned_ok(&target, "/T/anything", 44));
+
+        for (cmd, expected) in [
+            (ActiveCommand::Clean, HistoryCommand::Clean),
+            (ActiveCommand::Purge, HistoryCommand::Purge),
+            (ActiveCommand::Uninstall, HistoryCommand::Uninstall),
+            (ActiveCommand::Analyze, HistoryCommand::Analyze),
         ] {
             let dir = tempfile::tempdir().unwrap();
             let ledger = dir.path().join("history.jsonl");
-            let ledger_cmd = ledger_command_for(cmd);
+            let ledger_cmd = ledger_command_for(Some(cmd));
 
             let run_id = write_ledger_if_requested(ledger_cmd, &[&target], &report, &ledger);
+            assert!(run_id.is_some(), "{cmd:?} 应写账本并回传 run_id");
 
-            assert!(run_id.is_none(), "{cmd:?} 不该写账本，故不该有 run_id");
-            assert!(
-                !ledger.exists(),
-                "{cmd:?} 不该写账本，账本文件不该被创建（即便本次删除有成功项）"
+            let loaded = mc_core::history::load(&ledger);
+            assert_eq!(loaded.len(), 1, "{cmd:?} 应恰好写一条");
+            assert_eq!(
+                loaded[0].command, expected,
+                "{cmd:?} 必须记成自己的类型，不得混记"
             );
         }
     }

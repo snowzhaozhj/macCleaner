@@ -18,6 +18,11 @@
     type LiveItem,
     type FoundData,
   } from "../lib/format";
+  import {
+    canUndoFromReceipt,
+    showNoLandingNote,
+    NO_LANDING_NOTE,
+  } from "../lib/undo-availability";
   import { withViewTransition } from "../lib/transition";
   import { nextToast, dismissToast, type ToastState } from "../lib/toast";
   import { KNOWN_CATEGORIES } from "../lib/categories";
@@ -170,6 +175,14 @@
     if (paths.length === 0) return;
     error = null;
     cleaningPath = "";
+    // 回执派生态整批归零。留着上一次的 report/run_id 就等于：本次删除 reject 时 done 相位把
+    // 上一次的回执当本次的展示，还配一个能放回**上一次**清理的撤销按钮（同 uninstall）。
+    // `undoPromise` 也必须清——留着它，`runUndo` 的 `??=` 会跨轮次复用上一轮在途的 promise。
+    lastReport = null;
+    lastRunId = null;
+    undoRunId = null;
+    undoResult = null;
+    undoPromise = null;
     setPhase("cleaning");
     let report: CleanReport | null = null;
     let runId: string | null = null;
@@ -187,7 +200,6 @@
     if (report) {
       lastReport = report;
       lastRunId = runId;
-      undoResult = null; // 新一次清理：清掉上次撤销缓存，使本次撤销重新可发 IPC。
       // 单实例 toast：诚实「已移到废纸篓」（R11/R13）。
       if (report.success_count > 0) {
         toast = nextToast(toast, report.success_count, report.total_freed);
@@ -209,26 +221,52 @@
   // 故把撤销生命周期上提到父组件：`undoPromise` 合并并发调用；`undoResult` 缓存**有实际放回**的结果，
   // 后续任一入口再点都重放缓存、不再发 IPC——回执照样渲染真实「已放回 N」，二次 restore 不可能发生。
   // 空报告（无落点）不缓存：各入口据此走 Finder 降级、允许重试（R4），且重试仍空、不会误报。
+  //
+  // 三者一律**按 run_id 绑定**：晚发出的必须压过早发出的，早发出的响应不得写进晚一轮的状态。
+  // 少了这条绑定，「本轮 undo 在飞 → 再次扫描 → 又删一次 → 点撤销」会让新一轮拿到上一轮的
+  // promise（本轮根本不发 IPC），上一轮的结果还会写进本轮回执。Clean 尤其容易踩：同一页
+  // 「再次扫描」即可开始新一轮，不必切路由。
+  let undoRunId: string | null = null;
   let undoResult: RestoreReport | null = null;
   let undoPromise: Promise<RestoreReport> | null = null;
 
   function runUndo(): Promise<RestoreReport> {
     const id = lastRunId;
     if (!id) return Promise.resolve({ outcomes: [], dry_run: false });
+    // 在途/缓存只在**同一 run_id** 上复用。锚点已换（新一轮清理）却沿用旧句柄，就是把上一次
+    // 清理的放回当成本次的——doClean 已归零，这里再守一道：撤销是破坏性动作，不靠单点。
+    if (undoRunId !== id) {
+      undoRunId = id;
+      undoResult = null;
+      undoPromise = null;
+    }
     if (undoResult) return Promise.resolve(undoResult); // 已成功放回：重放缓存，绝不二次 restore。
     undoPromise ??= undo(id)
       .then((r) => {
+        // 迟到响应门禁：发起时的 id 已不是当前锚点 → 结果只回给当初的调用方，不写共享缓存。
+        if (lastRunId !== id) return r;
         if (r.outcomes.length > 0) undoResult = r;
         return r;
       })
       .finally(() => {
-        undoPromise = null;
+        // 只清**自己那一轮**的在途句柄：期间若已开始新一轮，undoPromise 里躺着的是新一轮的
+        // promise，无条件置 null 会把它丢掉、使那一轮的合并失效（并发点两次即发两次 IPC）。
+        if (undoRunId === id) undoPromise = null;
       });
     return undoPromise;
   }
 
+  /**
+   * 撤销入口的条件与「没有入口时那句出路说明」都取自 `undo-availability.ts`——四条给撤销按钮
+   * 的路径共用同一份判据与同一句文案。要点：**有账本行 ≠ 能放回**，零落点时给按钮就是给一个
+   * 必然拿到空恢复报告的假承诺。判据细节见那个模块的文档注释。
+   */
   const undoAction = $derived<(() => Promise<RestoreReport>) | null>(
-    lastRunId ? runUndo : null,
+    canUndoFromReceipt(lastRunId, lastReport) ? runUndo : null,
+  );
+
+  const noLandingNote = $derived(
+    showNoLandingNote({ done: phase === "done", runId: lastRunId, report: lastReport }),
   );
 
   // 撤销成功后收起 toast，避免「已移到废纸篓」文案与已撤销事实矛盾（R7）。
@@ -285,6 +323,11 @@
         onUndo={undoAction}
         {onUndone}
       />
+      {#if noLandingNote}
+        <!-- 没有一键撤销时的出路说明：只说事实（在废纸篓、账本没记下落点、只能手动放回），
+             不承诺放回。上方回执的「在访达中恢复」就是那条手动路径。 -->
+        <p class="note" data-testid="clean-no-landing-note">{NO_LANDING_NOTE}</p>
+      {/if}
     {:else}
       <SummaryHeader amount={selectedSize} {segments} {scanning} />
       <!-- 扫描期不在摘要区显示错误横幅：其高度变化会推动列表位移（防跳变）；错误在完成后呈现 -->
@@ -380,6 +423,11 @@
     padding: var(--sp-6) 0;
     text-align: center;
     color: var(--ink-muted);
+  }
+  .note {
+    margin: var(--sp-2) 0 0;
+    color: var(--ink-muted);
+    font-size: 0.85em;
   }
   .error {
     margin: var(--sp-2) 0 0;
